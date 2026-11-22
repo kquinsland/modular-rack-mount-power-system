@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+#MISE description="Capture the Rigol display as a PNG using lxi-tools and ImageMagick"
+#USAGE arg "[output]" help="Output PNG filename (defaults to a timestamped filename)"
+set -euo pipefail
+
+: "${SCOPE_IP:?Set SCOPE_IP in mise.local.toml}"
+output=${usage_output:-scope-$(date +%Y%m%d-%H%M%S).png}
+temp=$(mktemp -- "${output}.XXXXXX")
+trap 'rm -f -- "$temp"' EXIT
+
+# The scope sends incorrect CRCs on PNG text chunks. Re-encode the pixels
+# so strict PNG readers can open the capture.
+lxi screenshot --address "$SCOPE_IP" --plugin rigol-1000z - |
+    magick -quiet png:- -strip "png:$temp"
+mv -f -- "$temp" "$output"
+printf 'Saved %s\n' "$output"

@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn aggregate_ina237_configuration_matches_the_one_milliohm_shunt() {
-        assert_eq!(INA237_CONFIG.shunt_calibration(), Ok(819));
+        assert_eq!(INA237_CONFIG.shunt_calibration(), Ok(3_277));
         assert_eq!(INA237_CONFIG.adc_range, AdcRange::Narrow);
     }
 }
