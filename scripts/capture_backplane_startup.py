@@ -122,7 +122,7 @@ def capture(scope, dest, transient=False, *, j8_limit_ma=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default=os.getenv("SCOPE_IP"), help="scope LAN address (default SCOPE_IP)")
-    parser.add_argument("--out", type=Path, default=Path.cwd(), help="parent directory for captures")
+    parser.add_argument("--out", type=Path, default=Path(os.environ.get("BENCH_CAPTURE_DIR", Path.cwd())).expanduser(), help="parent directory for captures")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--j8-limit-ma", type=int, choices=(100, 200),
                        help="capture J8 and TP4 at 20 ms/div, labeling the manually set PSU limit in mA")

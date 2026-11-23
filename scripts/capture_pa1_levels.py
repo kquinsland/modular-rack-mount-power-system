@@ -118,7 +118,7 @@ def acquire(scope, psu, args):
     samples = values.tolist()
     stamp = datetime.now(timezone.utc)
     folder = args.out / f"pa1-levels-{stamp:%Y%m%dT%H%M%S.%fZ}"
-    folder.mkdir()
+    folder.mkdir(parents=True)
     with gzip.open(folder / "ch2.csv.gz", "wt", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["time_s", column])
@@ -154,7 +154,7 @@ def main():
     parser.add_argument("--power", choices=("programmer", "rd6006"), default="programmer",
                         help="programmer assumes target power is already present (default); rd6006 switches bench power")
     parser.add_argument("--port", default=os.getenv("RD6006_PORT"), help="serial device (default RD6006_PORT)")
-    parser.add_argument("--out", type=Path, default=Path.home() / "bench-captures")
+    parser.add_argument("--out", type=Path, default=Path(os.environ.get("BENCH_CAPTURE_DIR", Path.home() / "bench-captures")).expanduser())
     args = parser.parse_args()
     if args.power == "rd6006" and not args.port:
         parser.error("Set RD6006_PORT in mise.local.toml or pass --port.")

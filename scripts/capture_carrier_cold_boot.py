@@ -87,7 +87,7 @@ def main():
             raise ValueError("Channel time axes differ")
     dt, origin, ref = axis
     t = origin + (np.arange(len(vin)) - ref) * dt
-    folder = Path.home() / "bench-captures" / datetime.now(timezone.utc).strftime(
+    folder = Path(os.environ.get("BENCH_CAPTURE_DIR", Path.home() / "bench-captures")).expanduser() / datetime.now(timezone.utc).strftime(
         f"{prefix}-%Y%m%dT%H%M%S.%fZ")
     folder.mkdir(parents=True)
     np.savez_compressed(folder / "waveforms.npz", time_s=t, **{f"{reference}_V": vin, f"{signal_name}_V": enable})

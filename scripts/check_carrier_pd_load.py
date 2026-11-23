@@ -78,7 +78,7 @@ def exercise(samples, switch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=Path.home() / "bench-captures")
+    parser.add_argument("--out", type=Path, default=Path(os.environ.get("BENCH_CAPTURE_DIR", Path.home() / "bench-captures")).expanduser())
     args = parser.parse_args()
     if not all(os.getenv(key) for key in ("RD6006_PORT", "BW600_PORT")):
         parser.error("Set RD6006_PORT and BW600_PORT in mise.local.toml.")

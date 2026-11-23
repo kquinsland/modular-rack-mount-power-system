@@ -155,7 +155,7 @@ def main():
     parser.add_argument("target", type=str.upper, choices=CONTACTS)
     parser.add_argument("--host", default=os.getenv("SCOPE_IP"))
     parser.add_argument("--port", default=os.getenv("RD6006_PORT"), help="serial device (default RD6006_PORT)")
-    parser.add_argument("--out", type=Path, default=Path.home() / "bench-captures")
+    parser.add_argument("--out", type=Path, default=Path(os.environ.get("BENCH_CAPTURE_DIR", Path.home() / "bench-captures")).expanduser())
     args = parser.parse_args()
     if not args.port:
         parser.error("Set RD6006_PORT in mise.local.toml or pass --port.")

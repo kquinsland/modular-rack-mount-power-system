@@ -102,7 +102,7 @@ def run(scope, dest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default=os.getenv("SCOPE_IP"))
-    parser.add_argument("--out", type=Path, default=Path.home() / "bench-captures")
+    parser.add_argument("--out", type=Path, default=Path(os.environ.get("BENCH_CAPTURE_DIR", Path.home() / "bench-captures")).expanduser())
     args = parser.parse_args()
     if not args.host:
         parser.error("Set SCOPE_IP or pass --host")
