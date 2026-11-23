@@ -644,7 +644,7 @@ mod tests {
 #[derive(Debug, Args)]
 pub struct DiagArgs {
     /// Volatile carrier or MOD1 operation. Restore reinstates saved voltage options.
-    #[arg(value_parser = ["status", "on", "off", "identity", "module-status", "five-volts", "restore"])]
+    #[arg(value_parser = ["status", "on", "off", "identity", "module-status", "five-volts", "restore", "ina-sample", "module-sample"])]
     operation: String,
 }
 

@@ -15,6 +15,7 @@ pub mod register {
     pub const APPLY_FORCED_CURRENT: u16 = 0x0017;
     pub const FORCED_CURRENT_LOW: u16 = 0x0038;
     pub const FORCED_CURRENT_HIGH: u16 = 0x0039;
+    pub const FORCE_ADC_ON: u16 = 0x0018;
     pub const ADC_SELECT: u16 = 0x0040;
     pub const ADC_DATA_LOW: u16 = 0x0041;
     pub const ADC_DATA_HIGH: u16 = 0x0042;
@@ -291,6 +292,24 @@ impl Sw3538 {
             protocol: fast_charge & 0x0F,
             fast_charge: fast_charge & 0xC0 != 0,
         })
+    }
+
+    /// RG108_3_v1.2 sections 2.14, 2.17 and 2.23: VIN sampling defaults off.
+    pub async fn enable_input_voltage_adc<B: I2c>(
+        &mut self,
+        bus: &mut B,
+    ) -> Result<bool, Error<B::Error>> {
+        let previous = self.read_register(bus, register::FORCE_ADC_ON).await?;
+        let enable = 1 << 6;
+        if previous & enable == 0 {
+            for value in WRITE_ENABLE_SEQUENCE {
+                self.write_protected(bus, register::FORCE_ENABLE, value)
+                    .await?;
+            }
+            self.write_protected(bus, register::FORCE_ADC_ON, previous | enable)
+                .await?;
+        }
+        Ok(self.read_register(bus, register::FORCE_ADC_ON).await? & enable != 0)
     }
 
     pub async fn read_adc<B: I2c>(

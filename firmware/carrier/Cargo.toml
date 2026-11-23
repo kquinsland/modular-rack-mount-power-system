@@ -6,6 +6,8 @@ rust-version.workspace = true
 build = "build.rs"
 
 [features]
+diag-trial-image = []
+diag-confirm-trial = ["diag-trial-image"]
 default = []
 firmware-bin = [
     "dep:cortex-m",
@@ -91,3 +93,10 @@ path = "src/bin/diag.rs"
 required-features = ["firmware-bin", "embedded-can"]
 test = false
 bench = false
+
+[dependencies.embedded-storage]
+version = "0.3"
+
+[dependencies.sha2]
+version = "0.11"
+default-features = false

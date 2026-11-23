@@ -59,3 +59,7 @@ mod tests {
         assert_eq!(expand_classic_request(&compact[..7]), None);
     }
 }
+
+/// FD-only 48-byte replies contain signed little-endian i32 fields at offset 12.
+pub const INA_SAMPLE: u8 = 8;
+pub const MODULE_SAMPLE: u8 = 9;

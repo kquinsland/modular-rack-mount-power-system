@@ -7,7 +7,10 @@ use embassy_stm32::{
     can::{
         self, CanConfigurator,
         config::GlobalFilter,
-        filter::{Action, FilterType, StandardFilter, StandardFilterSlot},
+        filter::{
+            Action, ExtendedFilter, ExtendedFilterSlot, FilterType, StandardFilter,
+            StandardFilterSlot,
+        },
         frame::{FdFrame, Header},
     },
     gpio::{Level, Output, Speed},
@@ -29,16 +32,45 @@ bind_interrupts!(struct Irqs {
     FDCAN1_IT1 => can::IT1InterruptHandler<peripherals::FDCAN1>;
 });
 
+// The isolated bench has one carrier, provisionally addressed as node 1.
 #[embassy_executor::main]
 async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let mut cfg = embassy_stm32::Config::default();
     cfg.rcc.hsi.as_mut().unwrap().sys_div = HsiSysDiv::DIV2;
     let p = embassy_stm32::init(cfg);
     let mut enable = Output::new(p.PB3, Level::Low, Speed::Low);
+    #[cfg(feature = "diag-confirm-trial")]
+    let mut watchdog = {
+        let mut watchdog = embassy_stm32::wdg::IndependentWatchdog::new(p.IWDG, 2_000_000);
+        watchdog.unleash();
+        watchdog.pet();
+        watchdog
+    };
+    let regions = embassy_stm32::flash::Flash::new_blocking(p.FLASH).into_blocking_regions();
+    let flash = embassy_sync::blocking_mutex::Mutex::<
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        _,
+    >::new(core::cell::RefCell::new(regions.bank1_region));
+    let partitions =
+        embassy_boot_stm32::FirmwareUpdaterConfig::from_linkerfile_blocking(&flash, &flash);
+    let mut aligned = embassy_boot_stm32::AlignedBuffer([0; 8]);
+    let mut boot =
+        embassy_boot_stm32::BlockingFirmwareState::new(partitions.state, aligned.as_mut());
+    let boot_state = boot.get_state();
+    let writable = matches!(
+        boot_state,
+        Ok(embassy_boot_stm32::State::Boot | embassy_boot_stm32::State::Revert)
+    );
     let mut config = i2c::Config::default();
     config.timeout = Duration::from_millis(20);
     let mut i2c = i2c::I2c::new(p.I2C1, p.PB6, p.PB7, p.DMA1_CH1, p.DMA1_CH2, Irqs, config);
     let mut module = Sw3538::assuming_base_bank(DEFAULT_ADDRESS);
+    let ina = pdcan_drivers::ina237::Ina237::new(
+        pdcan_drivers::ina237::DEFAULT_ADDRESS,
+        carrier_firmware::INA237_CONFIG,
+    );
+    let mut vin_adc_ready = false;
+    let mut ina_ready = false;
     let mut original = None;
     let mut last = None;
     let mut cfg = CanConfigurator::new(p.FDCAN1, p.PB0, p.PB1, Irqs);
@@ -53,12 +85,91 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
             action: Action::StoreInFifo0,
         },
     );
+    cfg.properties().set_extended_filter(
+        ExtendedFilterSlot::_0,
+        ExtendedFilter::accept_all_into_fifo0(),
+    );
     let mut bus = cfg.into_normal_mode();
+    #[cfg(feature = "diag-confirm-trial")]
+    let writable = if matches!(boot_state, Ok(embassy_boot_stm32::State::Swap)) {
+        // The diagnostic image uses compiled-in board settings. MOD1 stays
+        // unpowered, so only the always-powered INA is probed during trial.
+        let mut manufacturer = [0; 2];
+        let uid = embassy_stm32::uid::uid();
+        let healthy = enable.is_set_low()
+            && uid != [0; 12]
+            && uid != [0xff; 12]
+            && carrier_firmware::DESCRIPTOR.validate().is_ok()
+            && matches!(
+                bus.properties().bus_error_mode(),
+                can::enums::BusErrorMode::ErrorActive
+            )
+            && i2c
+                .write_read(
+                    pdcan_drivers::ina237::DEFAULT_ADDRESS,
+                    &[0x3e],
+                    &mut manufacturer,
+                )
+                .await
+                .is_ok()
+            && manufacturer == 0x5449u16.to_be_bytes()
+            && ina.configure(&mut i2c).await.is_ok()
+            && ina.read_measurement(&mut i2c).await.is_ok();
+        if !healthy
+            || boot.mark_booted().is_err()
+            || !matches!(boot.get_state(), Ok(embassy_boot_stm32::State::Boot))
+        {
+            cortex_m::peripheral::SCB::sys_reset();
+        }
+        true
+    } else {
+        writable
+    };
+    let mut updater = carrier_firmware::update::Receiver::new(partitions.dfu, writable);
     loop {
-        let Ok(rx) = bus.read_fd().await else {
+        #[cfg(feature = "diag-confirm-trial")]
+        let received = {
+            watchdog.pet();
+            let Ok(result) =
+                embassy_time::with_timeout(Duration::from_millis(250), bus.read_fd()).await
+            else {
+                continue;
+            };
+            result
+        };
+        #[cfg(not(feature = "diag-confirm-trial"))]
+        let received = bus.read_fd().await;
+        let Ok(rx) = received else {
             continue;
         };
         let packet = &rx.frame;
+        if let embedded_can::Id::Extended(id) = packet.id() {
+            if packet.header().fdcan()
+                && packet.header().bit_rate_switching()
+                && !packet.header().rtr()
+            {
+                if let Ok(id) = pdcan_protocol::ExtendedId::new(id.as_raw())
+                    && let Some(frame) = updater.respond(id, packet.data(), || {
+                        enable.set_low();
+                        boot.mark_updated()
+                            .map_err(|_| pdcan_types::UpdateError::Storage)
+                    })
+                    && let Some(id) = embedded_can::ExtendedId::new(frame.id().get())
+                    && let Ok(reply) = FdFrame::new(
+                        Header::new_fd(id.into(), frame.payload().len() as u8, false, true),
+                        frame.payload(),
+                    )
+                {
+                    bus.write_fd(&reply).await;
+                    if updater.activating() {
+                        // Bound ACK drain even when the host disconnects mid-activation.
+                        embassy_time::Timer::after_millis(50).await;
+                        cortex_m::peripheral::SCB::sys_reset();
+                    }
+                }
+            }
+            continue;
+        }
         if packet.id() != &req.into() || packet.header().rtr() {
             continue;
         }
@@ -74,6 +185,79 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         if request[0] != diag::VERSION || request[10..] != [0; 6] {
             continue;
         }
+        if !classic && matches!(request[1], diag::INA_SAMPLE | diag::MODULE_SAMPLE) {
+            use pdcan_drivers::sw3538::AdcChannel::*;
+            let mut response = [0u8; 48];
+            response[..10].copy_from_slice(&request[..10]);
+            response[11] = u8::from(enable.is_set_high());
+            let mut fields = [0i32; 6];
+            let result = async {
+                if request[1] == diag::INA_SAMPLE {
+                    if !ina_ready {
+                        ina.configure(&mut i2c).await.map_err(|_| 2u8)?;
+                        embassy_time::Timer::after_millis(100).await;
+                        ina_ready = true;
+                    }
+                    let m = ina.read_measurement(&mut i2c).await.map_err(|_| 2u8)?;
+                    fields = [
+                        m.bus_voltage_mv as i32,
+                        m.shunt_voltage_uv,
+                        m.current_ma,
+                        m.power_mw as i32,
+                        i32::from(m.die_temperature_centi_c),
+                        i32::from(m.diagnostic_flags),
+                    ];
+                } else {
+                    if enable.is_set_low() {
+                        return Err(1u8);
+                    }
+                    if !vin_adc_ready {
+                        if !module
+                            .enable_input_voltage_adc(&mut i2c)
+                            .await
+                            .map_err(|_| 2u8)?
+                        {
+                            return Err(4u8);
+                        }
+                        embassy_time::Timer::after_millis(100).await;
+                        vin_adc_ready = true;
+                    }
+                    for (field, channel) in fields.iter_mut().zip([
+                        InputVoltage,
+                        OutputVoltage,
+                        Port1Current,
+                        Port2Current,
+                    ]) {
+                        *field = module
+                            .read_adc(&mut i2c, channel)
+                            .await
+                            .map_err(|_| 2u8)?
+                            .value() as i32;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            response[10] = result.err().unwrap_or(0);
+            for (chunk, value) in response[12..].chunks_exact_mut(4).zip(fields) {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+            let reply = StandardId::new(diag::RESPONSE_ID).unwrap();
+            bus.write_fd(
+                &FdFrame::new(
+                    Header::new_fd(
+                        reply.into(),
+                        48,
+                        false,
+                        packet.header().bit_rate_switching(),
+                    ),
+                    &response,
+                )
+                .unwrap(),
+            )
+            .await;
+            continue;
+        }
         let response = match last {
             Some((previous, response)) if previous == *request => response,
             _ => {
@@ -85,6 +269,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                         0
                     }
                     diag::OFF => {
+                        vin_adc_ready = false;
                         enable.set_low();
                         0
                     }

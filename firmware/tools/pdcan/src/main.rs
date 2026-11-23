@@ -316,6 +316,8 @@ mod linux {
             "off" => OFF,
             "identity" => IDENTITY,
             "module-status" => MODULE_STATUS,
+            "ina-sample" => INA_SAMPLE,
+            "module-sample" => MODULE_SAMPLE,
             "five-volts" => FIVE_VOLTS,
             "restore" => RESTORE,
             _ => return Err("unknown diagnostic operation".into()),
@@ -332,6 +334,10 @@ mod linux {
             .map_err(|e| CliError::Transport(e.to_string()))?
             .trim()
             == "16";
+        let telemetry = matches!(op, INA_SAMPLE | MODULE_SAMPLE);
+        if classic && telemetry {
+            return Err("telemetry requires CAN FD".into());
+        }
         let compact = CanDataFrame::new(StandardId::new(REQUEST_ID).unwrap(), &data[..8]).unwrap();
         for _ in 0..=options.retries {
             (if classic {
@@ -351,6 +357,39 @@ mod linux {
                 };
                 if reply.id() != reply_id {
                     continue;
+                }
+                if telemetry {
+                    let CanAnyFrame::Fd(frame) = reply else {
+                        continue;
+                    };
+                    let bytes = frame.data();
+                    if bytes.len() != 48 || bytes[..10] != data[..10] {
+                        continue;
+                    }
+                    if bytes[10] != 0 {
+                        return Err(CliError::NodeRejected(format!(
+                            "{name} failed with diagnostic code {}",
+                            bytes[10]
+                        )));
+                    }
+                    let names: &[&str] = if op == INA_SAMPLE {
+                        &[
+                            "bus_mV",
+                            "shunt_uV",
+                            "current_mA",
+                            "power_mW",
+                            "die_centiC",
+                            "flags",
+                        ]
+                    } else {
+                        &["input_uV", "output_uV", "port1_uA", "port2_uA"]
+                    };
+                    let mut result = serde_json::json!({"operation":name,"pd_enable":bytes[11]!=0});
+                    for (key, chunk) in names.iter().zip(bytes[12..].chunks_exact(4)) {
+                        result[*key] = i32::from_le_bytes(chunk.try_into().unwrap()).into();
+                    }
+                    println!("{result}");
+                    return Ok(());
                 }
                 let bytes: [u8; 16] = match reply {
                     CanAnyFrame::Normal(f) if classic => {
@@ -808,12 +847,20 @@ mod linux {
             },
         )
         .map_err(codec)?;
-        let ack = send_firmware_request(options, &socket, begin, |ack| {
+        let ack = send_firmware_request(options, node, &socket, begin, |ack| {
             ack.request_id == options.request_id && ack.session == session
         })?;
         require_update_ok(ack)?;
 
-        transfer_image(options, &socket, node, session, &bundle, ack.next_offset)?;
+        transfer_image(
+            options,
+            &socket,
+            node,
+            session,
+            &bundle,
+            ack.next_offset,
+            ack.window_frames,
+        )?;
 
         let finish_id = RequestId(options.request_id.0.wrapping_add(1));
         let finish = encode_firmware_request(
@@ -825,7 +872,7 @@ mod linux {
             },
         )
         .map_err(codec)?;
-        let ack = send_firmware_request(options, &socket, finish, |ack| {
+        let ack = send_firmware_request(options, node, &socket, finish, |ack| {
             ack.request_id == finish_id && ack.session == session
         })?;
         require_update_ok(ack)?;
@@ -846,11 +893,20 @@ mod linux {
         session: UpdateSessionId,
         bundle: &Bundle<'_>,
         mut offset: u32,
+        window_frames: u8,
     ) -> CliResult<()> {
         while offset < bundle.manifest.image_size {
             let window_start = offset;
             for _ in 0..=options.retries {
-                let sent_until = send_data_window(options, socket, node, session, bundle, offset)?;
+                let sent_until = send_data_window(
+                    options,
+                    socket,
+                    node,
+                    session,
+                    bundle,
+                    offset,
+                    window_frames,
+                )?;
                 if let Some(next_offset) =
                     receive_window_ack(options, socket, node, session, sent_until)?
                     && next_offset > window_start
@@ -876,9 +932,10 @@ mod linux {
         session: UpdateSessionId,
         bundle: &Bundle<'_>,
         offset: u32,
+        window_frames: u8,
     ) -> CliResult<u32> {
         let mut sent_until = offset;
-        for _ in 0..FIRMWARE_WINDOW_FRAMES {
+        for _ in 0..window_frames.clamp(1, FIRMWARE_WINDOW_FRAMES) {
             if sent_until >= bundle.manifest.image_size {
                 break;
             }
@@ -991,7 +1048,7 @@ mod linux {
             },
         )
         .map_err(codec)?;
-        let ack = send_firmware_request(options, &socket, request, |ack| {
+        let ack = send_firmware_request(options, node, &socket, request, |ack| {
             ack.request_id == request_id && ack.session == status.session
         })?;
         require_update_ok(ack)?;
@@ -1012,7 +1069,7 @@ mod linux {
             },
         )
         .map_err(codec)?;
-        let ack = send_firmware_request(options, &socket, request, |ack| {
+        let ack = send_firmware_request(options, node, &socket, request, |ack| {
             ack.request_id == request_id
         })?;
         require_update_ok(ack)?;
@@ -1022,6 +1079,7 @@ mod linux {
 
     fn send_firmware_request(
         options: &Options,
+        node: NodeId,
         socket: &CanFdSocket,
         frame: WireFrame,
         matches: impl Fn(FirmwareAck) -> bool,
@@ -1034,6 +1092,8 @@ mod linux {
                     continue;
                 };
                 if let Ok(ack) = decode_firmware_ack(id, payload)
+                    && ack.node == node.get()
+                    && ack.requester == options.requester
                     && matches(ack)
                 {
                     return Ok(ack);
