@@ -121,10 +121,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("ground", "ripple"))
     parser.add_argument("--capacitor", choices=("C4", "C10"), default="C10")
-    parser.add_argument("--port", default="/dev/ttyUSB0")
+    parser.add_argument("--port", default=os.getenv("RD6006_PORT"), help="serial device (default RD6006_PORT)")
     parser.add_argument("--host", default=os.getenv("SCOPE_IP"))
     parser.add_argument("--out", type=Path, default=Path.home() / "bench-captures")
     args = parser.parse_args()
+    if not args.port:
+        parser.error("Set RD6006_PORT in mise.local.toml or pass --port.")
     if not args.host:
         parser.error("Set SCOPE_IP or pass --host")
     signal.signal(signal.SIGTERM, terminate)

@@ -153,9 +153,11 @@ def main():
     parser.add_argument("--host", default=os.getenv("SCOPE_IP"))
     parser.add_argument("--power", choices=("programmer", "rd6006"), default="programmer",
                         help="programmer assumes target power is already present (default); rd6006 switches bench power")
-    parser.add_argument("--port", default="/dev/ttyUSB0")
+    parser.add_argument("--port", default=os.getenv("RD6006_PORT"), help="serial device (default RD6006_PORT)")
     parser.add_argument("--out", type=Path, default=Path.home() / "bench-captures")
     args = parser.parse_args()
+    if args.power == "rd6006" and not args.port:
+        parser.error("Set RD6006_PORT in mise.local.toml or pass --port.")
     if not args.host or args.delay < 0:
         parser.error("Set SCOPE_IP or pass --host, and use a nonnegative delay.")
     subprocess.run(["cargo", "build", "--release", "--target", TARGET, "-p", "backplane-firmware",
