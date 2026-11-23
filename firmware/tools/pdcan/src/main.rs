@@ -207,6 +207,7 @@ mod linux {
     pub fn run(arguments: &[String]) -> CliResult<()> {
         let (options, command) = parse_options(arguments)?;
         match command.first().map(String::as_str) {
+            Some("diag") => diag_command(&options, &command[1..]),
             Some("monitor") => monitor(&options, &command[1..]),
             Some("scan") => scan(&options, None),
             Some("info") => {
@@ -301,6 +302,107 @@ mod linux {
         CanFdSocket::open(&options.interface).map_err(|error| {
             CliError::Transport(format!("cannot open {}: {error}", options.interface))
         })
+    }
+
+    fn diag_command(options: &Options, arguments: &[String]) -> CliResult<()> {
+        use pdcan_protocol::diag::*;
+        use socketcan::{CanDataFrame, StandardId};
+        let [name] = arguments else {
+            return Err("expected diagnostic operation".into());
+        };
+        let op = match name.as_str() {
+            "status" => STATUS,
+            "on" => ON,
+            "off" => OFF,
+            "identity" => IDENTITY,
+            "module-status" => MODULE_STATUS,
+            "five-volts" => FIVE_VOLTS,
+            "restore" => RESTORE,
+            _ => return Err("unknown diagnostic operation".into()),
+        };
+        let mut data = [0; 16];
+        data[0] = VERSION;
+        data[1] = op;
+        data[2..10].copy_from_slice(&options.request_id.0.to_le_bytes());
+        let mut request = CanFdFrame::new(StandardId::new(REQUEST_ID).unwrap(), &data).unwrap();
+        request.set_brs(true);
+        let socket = open(options)?;
+        let reply_id = StandardId::new(RESPONSE_ID).unwrap().into();
+        let classic = fs::read_to_string(format!("/sys/class/net/{}/mtu", options.interface))
+            .map_err(|e| CliError::Transport(e.to_string()))?
+            .trim()
+            == "16";
+        let compact = CanDataFrame::new(StandardId::new(REQUEST_ID).unwrap(), &data[..8]).unwrap();
+        for _ in 0..=options.retries {
+            (if classic {
+                socket.write_frame(&compact)
+            } else {
+                socket.write_frame(&request)
+            })
+            .map_err(|e| CliError::Transport(e.to_string()))?;
+            let deadline = Instant::now() + options.timeout;
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                let reply = match socket.read_frame_timeout(remaining) {
+                    Ok(frame) => frame,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        break;
+                    }
+                    Err(e) => return Err(CliError::Transport(e.to_string())),
+                };
+                if reply.id() != reply_id {
+                    continue;
+                }
+                let bytes: [u8; 16] = match reply {
+                    CanAnyFrame::Normal(f) if classic => {
+                        let Some(data) = expand_classic_response(f.data(), &data) else {
+                            continue;
+                        };
+                        data
+                    }
+                    CanAnyFrame::Fd(f) if !classic => {
+                        let Ok(data) = f.data().try_into() else {
+                            continue;
+                        };
+                        data
+                    }
+                    _ => continue,
+                };
+                if bytes[..10] != data[..10] {
+                    continue;
+                }
+                if bytes[10] != 0 {
+                    let reason = match bytes[10] {
+                        1 => "module power disabled",
+                        2 => "I2C access failed",
+                        3 => "no voltage options saved",
+                        4 => "voltage option readback mismatch",
+                        _ => "unsupported operation",
+                    };
+                    return Err(CliError::NodeRejected(format!("{name}: {reason}")));
+                }
+                let mut result = serde_json::json!({"operation":name,"pd_enable":bytes[11]!=0});
+                match op {
+                    IDENTITY => {
+                        result["chip_version"] = bytes[12].into();
+                        result["system_max_power_W"] = bytes[13].into();
+                    }
+                    MODULE_STATUS => {
+                        result["protocol"] = bytes[12].into();
+                        result["pd_revision_code"] = bytes[13].into();
+                        result["port_1_online"] = (bytes[14] != 0).into();
+                        result["buck_enabled"] = (bytes[15] != 0).into();
+                    }
+                    FIVE_VOLTS | RESTORE => result["voltage_options"] = bytes[12].into(),
+                    _ => {}
+                }
+                println!("{result}");
+                return Ok(());
+            }
+        }
+        Err(CliError::Timeout(format!(
+            "no diagnostic reply on {}",
+            options.interface
+        )))
     }
 
     fn monitor(options: &Options, arguments: &[String]) -> CliResult<()> {

@@ -19,6 +19,7 @@ firmware-bin = [
 ]
 
 [dependencies]
+embedded-can = { version = "0.4", optional = true }
 cortex-m = { version = "0.7", features = ["critical-section-single-core"], optional = true }
 cortex-m-rt = { version = "0.7", optional = true }
 embassy-boot-stm32 = { version = "0.8", optional = true }
@@ -41,3 +42,52 @@ bench = false
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "carrier-led-test"
+path = "src/bin/led_test.rs"
+required-features = ["firmware-bin"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-pd-enable-test"
+path = "src/bin/pd_enable_test.rs"
+required-features = ["firmware-bin"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-ina237-test"
+path = "src/bin/ina237_test.rs"
+required-features = ["firmware-bin"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-can-fd-test"
+path = "src/bin/can_fd_test.rs"
+required-features = ["firmware-bin", "embedded-can"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-pd-port-test"
+path = "src/bin/pd_port_test.rs"
+required-features = ["firmware-bin"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-pd-cycle-test"
+path = "src/bin/pd_cycle_test.rs"
+required-features = ["firmware-bin"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-diag"
+path = "src/bin/diag.rs"
+required-features = ["firmware-bin", "embedded-can"]
+test = false
+bench = false

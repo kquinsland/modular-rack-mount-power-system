@@ -391,6 +391,23 @@ impl Sw3538 {
             .await
     }
 
+    /// Read the enabled optional fixed PDOs, preserving the complete register for restoration.
+    pub async fn voltage_options<B: I2c>(&mut self, bus: &mut B) -> Result<u8, Error<B::Error>> {
+        let value = self.read_register(bus, register::PD_VOLTAGE_ENABLE).await?;
+        self.return_to_base_bank(bus).await?;
+        Ok(value)
+    }
+
+    pub async fn advertise_voltage_options<B: I2c>(
+        &mut self,
+        bus: &mut B,
+        options: u8,
+    ) -> Result<(), Error<B::Error>> {
+        self.write_protected(bus, register::PD_VOLTAGE_ENABLE, options)
+            .await?;
+        self.send_source_capabilities(bus).await
+    }
+
     pub async fn send_source_capabilities<B: I2c>(
         &mut self,
         bus: &mut B,

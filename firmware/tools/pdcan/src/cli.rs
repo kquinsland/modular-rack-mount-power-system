@@ -76,6 +76,8 @@ impl NetworkArgs {
 
 #[derive(Debug, Subcommand, CommandSchema)]
 pub enum Commands {
+    /// Control one diagnostic carrier on an isolated bench CAN bus.
+    Diag(DiagArgs),
     /// Display valid CAN-FD frames until interrupted.
     Monitor(MonitorArgs),
     /// Decode one 29-bit PDCAN identifier without accessing CAN.
@@ -113,6 +115,7 @@ pub enum Commands {
 impl Commands {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
         match self {
+            Self::Diag(args) => args.run(network),
             Self::Monitor(args) => args.run(network),
             Self::DecodeId(args) => args.run(network),
             Self::Scan(args) => args.run(network),
@@ -635,5 +638,19 @@ mod tests {
         assert!(help.contains("firmware"));
         assert!(!help.contains("NODE.PORT"));
         assert!(!help.contains("backpack"));
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct DiagArgs {
+    /// Volatile carrier or MOD1 operation. Restore reinstates saved voltage options.
+    #[arg(value_parser = ["status", "on", "off", "identity", "module-status", "five-volts", "restore"])]
+    operation: String,
+}
+
+#[schema_handler(run)]
+impl DiagArgs {
+    fn run(self, network: &NetworkArgs) -> CliResult<()> {
+        network.execute(vec!["diag".into(), self.operation])
     }
 }

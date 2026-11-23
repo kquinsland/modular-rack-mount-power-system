@@ -10,6 +10,7 @@ slsa = true
 lockfile_platforms = ["macos-arm64", "linux-x64", "linux-arm64"]
 
 [env]
+_.path = ["{{config_root}}/firmware/target/debug"]
 GH_REPO = "kquinsland/modular-rack-mount-power-system"
 
 [settings.python]

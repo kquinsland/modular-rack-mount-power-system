@@ -11,6 +11,8 @@ use pdcan_types::{
     TemperatureSource, UpdateError, UpdateImpact, UpdateManifest, UpdateSessionId, UpdateState,
 };
 
+pub mod diag;
+
 pub const EXTENDED_ID_MASK: u32 = 0x1FFF_FFFF;
 pub const BROADCAST_NODE: u8 = 0;
 pub const INVALID_NODE: u8 = 0xFF;
