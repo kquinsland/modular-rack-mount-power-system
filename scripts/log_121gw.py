@@ -53,13 +53,14 @@ def frames(buffer, chunk):
         yield packet
 
 
-def reading(packet):
+def reading(packet, dc_mv=False):
+    decimals = (3, 2) if dc_mv else DECIMAL_PLACES
     mode = packet[5] & 0x1f
     index = packet[6] & 0x0f
     status = []
-    if mode != 21:
-        status.append("select DC A")
-    if index >= len(DECIMAL_PLACES):
+    if mode != (3 if dc_mv else 21):
+        status.append("select DC mV" if dc_mv else "select DC A")
+    if index >= len(decimals):
         status.append("unsupported range")
     if packet[6] & 0x80:
         status.append("overload")
@@ -80,7 +81,7 @@ def reading(packet):
     counts = ((packet[5] >> 6) << 16) | int.from_bytes(packet[7:9], "big")
     if packet[6] & 0x40:
         counts = -counts
-    places = DECIMAL_PLACES[index]
+    places = decimals[index]
     return mode, index, "ok", f"{counts / 10 ** places:.{places}f}"
 
 
@@ -117,7 +118,7 @@ async def capture(args):
         output.parent.mkdir(parents=True, exist_ok=True)
         with output.open("x", newline="") as stream:
             writer = csv.writer(stream)
-            writer.writerow(("utc", "monotonic_s", "address", "mode", "range", "status", "current_A", "packet_hex"))
+            writer.writerow(("utc", "monotonic_s", "address", "mode", "range", "status", "voltage_mV" if args.dc_mv else "current_A", "packet_hex"))
             await client.start_notify(CHARACTERISTIC, receive)
             print(f"Listening to {meter.address}, writing {output}", file=sys.stderr)
             started = last_frame = time.monotonic()
@@ -138,20 +139,21 @@ async def capture(args):
                 mono, utc, chunk = event
                 for packet in frames(buffer, chunk):
                     last_frame = mono
-                    mode, index, status, amps = reading(packet)
+                    mode, index, status, value = reading(packet, args.dc_mv)
                     writer.writerow((utc.isoformat(), f"{mono:.9f}", meter.address, mode, index,
-                                     status, amps, packet.hex()))
+                                     status, value, packet.hex()))
                     stream.flush()
                     valid += status == "ok"
                     if last_status != status:
-                        print(f"121GW: {status} {amps}", file=sys.stderr)
+                        print(f"121GW: {status} {value}", file=sys.stderr)
                         last_status = status
             if valid == 0:
-                raise RuntimeError("No live DC A samples captured. Check the meter's mode and range.")
+                raise RuntimeError("No live samples in the requested mode. Check the meter's mode and range.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dc-mv", action="store_true", help="record DC millivolts instead of amperes")
     parser.add_argument("--scan", action="store_true", help="list nearby advertising 121GW meters")
     parser.add_argument("--address", help="select a meter by its BLE address")
     parser.add_argument("--seconds", type=int, help="capture duration after subscription (default: until Ctrl-C)")
