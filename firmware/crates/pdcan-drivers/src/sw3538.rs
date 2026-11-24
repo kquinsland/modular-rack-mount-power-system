@@ -411,6 +411,32 @@ impl Sw3538 {
     }
 
     /// Read the enabled optional fixed PDOs, preserving the complete register for restoration.
+    pub async fn pdo_settings<B: I2c>(&mut self, bus: &mut B) -> Result<[u8; 4], Error<B::Error>> {
+        let policy = self.read_register(bus, register::PD_CONTROL).await?;
+        let mode = self
+            .read_register(bus, register::PD_FIXED_CURRENT_CONTROL)
+            .await?;
+        let high = self
+            .read_register(bus, register::PD_20V_CURRENT_HIGH)
+            .await?;
+        let low = self
+            .read_register(bus, register::PD_FIXED_CURRENT_LOW)
+            .await?;
+        self.return_to_base_bank(bus).await?;
+        Ok([policy, mode, high, low])
+    }
+
+    /// Bench-only: change only Reg0x122 bit 1; the caller must bound the
+    /// programmed current and restore defaults by power cycling the module.
+    pub async fn ignore_marker_for_advertisement<B: I2c>(
+        &mut self,
+        bus: &mut B,
+    ) -> Result<(), Error<B::Error>> {
+        self.modify_protected(bus, register::PD_CONTROL, 2, 0)
+            .await?;
+        self.send_source_capabilities(bus).await
+    }
+
     pub async fn voltage_options<B: I2c>(&mut self, bus: &mut B) -> Result<u8, Error<B::Error>> {
         let value = self.read_register(bus, register::PD_VOLTAGE_ENABLE).await?;
         self.return_to_base_bank(bus).await?;

@@ -7,6 +7,8 @@ build = "build.rs"
 
 [features]
 default = []
+diag-trial-image = []
+diag-loaded-update = ["diag-trial-image"]
 firmware-bin = [
     "dep:cortex-m",
     "dep:cortex-m-rt",
@@ -20,6 +22,7 @@ firmware-bin = [
 ]
 
 [dependencies]
+pdcan-update-receiver = { path = "../crates/pdcan-update-receiver" }
 embedded-can = { version = "0.4", optional = true }
 embassy-embedded-hal = { version = "0.6", optional = true }
 cortex-m = { version = "0.7", features = ["critical-section-single-core"], optional = true }
@@ -72,3 +75,11 @@ bench = false
 
 [lints]
 workspace = true
+
+
+[[bin]]
+name = "backplane-diag"
+path = "src/bin/diag.rs"
+required-features = ["firmware-bin", "embedded-can"]
+test = false
+bench = false

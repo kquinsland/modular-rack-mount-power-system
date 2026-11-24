@@ -32,6 +32,16 @@ bind_interrupts!(struct Irqs {
     FDCAN1_IT1 => can::IT1InterruptHandler<peripherals::FDCAN1>;
 });
 
+const STARTUP_PROFILE: pdcan_drivers::sw3538::FixedPdoPlan = pdcan_drivers::sw3538::FixedPdoPlan {
+    pd_enabled: true,
+    enabled_voltage_bits: 8,
+    current_5v_10ma: 300,
+    current_9v_10ma: 0,
+    current_12v_10ma: 0,
+    current_15v_10ma: 0,
+    current_20v_10ma: 500,
+};
+
 // The isolated bench has one carrier, provisionally addressed as node 1.
 #[embassy_executor::main]
 async fn main(_spawner: embassy_executor::Spawner) -> ! {
@@ -139,7 +149,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     } else {
         writable
     };
-    let mut updater = carrier_firmware::update::Receiver::new(partitions.dfu, writable);
+    let mut updater = carrier_firmware::update::receiver(partitions.dfu, writable);
     loop {
         #[cfg(feature = "diag-confirm-trial")]
         let received = {
@@ -286,8 +296,50 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                 response[10] = match request[1] {
                     diag::STATUS => 0,
                     diag::ON => {
-                        enable.set_high();
-                        0
+                        if enable.is_set_high() {
+                            0
+                        } else {
+                            original = None;
+                            vin_adc_ready = false;
+                            module = Sw3538::assuming_base_bank(DEFAULT_ADDRESS);
+                            enable.set_high();
+                            let until = embassy_time::Instant::now() + Duration::from_millis(600);
+                            let result = async {
+                                // Poll a base-bank identity register while the module starts.
+                                loop {
+                                    if module.read_identity(&mut i2c).await.is_ok() {
+                                        break;
+                                    }
+                                    if embassy_time::Instant::now() >= until {
+                                        return Err(2u8);
+                                    }
+                                    module = Sw3538::assuming_base_bank(DEFAULT_ADDRESS);
+                                    embassy_time::Timer::after_millis(1).await;
+                                }
+                                module
+                                    .apply_fixed_pdo_plan(&mut i2c, STARTUP_PROFILE)
+                                    .await
+                                    .map_err(|_| 2u8)?;
+                                let r = module.pdo_settings(&mut i2c).await.map_err(|_| 2u8)?;
+                                if r[0] & 3 != 3
+                                    || r[1] & 0xa0 != 0x20
+                                    || r[2] != 125
+                                    || r[3] >> 6 != 0
+                                    || module.voltage_options(&mut i2c).await.map_err(|_| 2u8)? != 8
+                                {
+                                    return Err(4u8);
+                                }
+                                module
+                                    .send_source_capabilities(&mut i2c)
+                                    .await
+                                    .map_err(|_| 2u8)
+                            }
+                            .await;
+                            if result.is_err() {
+                                enable.set_low();
+                            }
+                            result.err().unwrap_or(0)
+                        }
                     }
                     diag::OFF => {
                         vin_adc_ready = false;
@@ -295,6 +347,44 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                         0
                     }
                     _ if enable.is_set_low() => 1,
+                    diag::PDO_SETTINGS | diag::PDO_100W | diag::PDO_100W_UNMARKED => {
+                        let result = async {
+                            let settings = module.pdo_settings(&mut i2c).await.map_err(|_| 2u8)?;
+                            if request[1] != diag::PDO_SETTINGS {
+                                if settings[0] & 2 == 0 {
+                                    return Err(6u8);
+                                }
+                                module
+                                    .apply_fixed_pdo_plan(&mut i2c, STARTUP_PROFILE)
+                                    .await
+                                    .map_err(|_| 2u8)?;
+                                module
+                                    .send_source_capabilities(&mut i2c)
+                                    .await
+                                    .map_err(|_| 2u8)?;
+                            }
+                            if request[1] == diag::PDO_100W_UNMARKED {
+                                let regs = module.pdo_settings(&mut i2c).await.map_err(|_| 2u8)?;
+                                if regs[1] & 0xa0 != 0x20
+                                    || regs[2] != 125
+                                    || regs[3] >> 6 != 0
+                                    || module.voltage_options(&mut i2c).await.map_err(|_| 2u8)? != 8
+                                {
+                                    return Err(4u8);
+                                }
+                                module
+                                    .ignore_marker_for_advertisement(&mut i2c)
+                                    .await
+                                    .map_err(|_| 2u8)?;
+                            }
+                            response[12..16].copy_from_slice(
+                                &module.pdo_settings(&mut i2c).await.map_err(|_| 2u8)?,
+                            );
+                            Ok(())
+                        }
+                        .await;
+                        result.err().unwrap_or(0)
+                    }
                     diag::IDENTITY => match module.read_identity(&mut i2c).await {
                         Ok(id) => {
                             response[12] = id.chip_version;

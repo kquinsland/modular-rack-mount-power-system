@@ -316,8 +316,11 @@ mod linux {
             "off" => OFF,
             "identity" => IDENTITY,
             "module-status" => MODULE_STATUS,
-            "ina-sample" => INA_SAMPLE,
+            "ina-sample" | "backplane-ina-sample" => INA_SAMPLE,
             "module-sample" => MODULE_SAMPLE,
+            "pdo-settings" => PDO_SETTINGS,
+            "pdo-100w" => PDO_100W,
+            "pdo-100w-unmarked" => PDO_100W_UNMARKED,
             "five-volts" => FIVE_VOLTS,
             "restore" => RESTORE,
             _ => return Err("unknown diagnostic operation".into()),
@@ -326,10 +329,16 @@ mod linux {
         data[0] = VERSION;
         data[1] = op;
         data[2..10].copy_from_slice(&options.request_id.0.to_le_bytes());
-        let mut request = CanFdFrame::new(StandardId::new(REQUEST_ID).unwrap(), &data).unwrap();
+        let backplane = name == "backplane-ina-sample";
+        let (request_id, response_id) = if backplane {
+            (BACKPLANE_REQUEST_ID, BACKPLANE_RESPONSE_ID)
+        } else {
+            (REQUEST_ID, RESPONSE_ID)
+        };
+        let mut request = CanFdFrame::new(StandardId::new(request_id).unwrap(), &data).unwrap();
         request.set_brs(true);
         let socket = open(options)?;
-        let reply_id = StandardId::new(RESPONSE_ID).unwrap().into();
+        let reply_id = StandardId::new(response_id).unwrap().into();
         let classic = fs::read_to_string(format!("/sys/class/net/{}/mtu", options.interface))
             .map_err(|e| CliError::Transport(e.to_string()))?
             .trim()
@@ -384,7 +393,10 @@ mod linux {
                     } else {
                         &["input_uV", "output_uV", "port1_uA", "port2_uA"]
                     };
-                    let mut result = serde_json::json!({"operation":name,"pd_enable":bytes[11]!=0});
+                    let mut result = serde_json::json!({"operation":name});
+                    if !backplane {
+                        result["pd_enable"] = (bytes[11] != 0).into();
+                    }
                     for (key, chunk) in names.iter().zip(bytes[12..].chunks_exact(4)) {
                         result[*key] = i32::from_le_bytes(chunk.try_into().unwrap()).into();
                     }
@@ -431,6 +443,13 @@ mod linux {
                         result["port_1_online"] = (bytes[14] != 0).into();
                         result["buck_enabled"] = (bytes[15] != 0).into();
                     }
+                    PDO_SETTINGS | PDO_100W | PDO_100W_UNMARKED => {
+                        result["registers_122_125_12a_12b"] = serde_json::json!(&bytes[12..16]);
+                        result["emarker_policy"] = (bytes[12] & 2 != 0).into();
+                        result["automatic_fixed_current"] = (bytes[13] & 128 != 0).into();
+                        result["manual_20v_mA"] =
+                            (((u32::from(bytes[14]) << 2) | u32::from(bytes[15] >> 6)) * 10).into();
+                    }
                     FIVE_VOLTS | RESTORE => result["voltage_options"] = bytes[12].into(),
                     _ => {}
                 }
@@ -460,10 +479,23 @@ mod linux {
                 continue;
             };
             if let Ok(header) = decode_header(id) {
-                println!(
-                    "id={:#010x} header={header:?} payload={payload:02x?}",
-                    id.get()
-                );
+                if let Ok(t) = pdcan_protocol::decode_temperature(id, payload) {
+                    let reading = t.reading;
+                    let value = reading.temperature_centi_c.map_or_else(
+                        || "unavailable".to_owned(),
+                        |v| format!("{:.2} °C", f64::from(v) / 100.0),
+                    );
+                    println!(
+                        "node={} sensor={:?} id={:016x} seq={} status={:?} temperature={value}",
+                        t.node, reading.sensor.source, reading.sensor.identifier,
+                        reading.sequence, reading.status
+                    );
+                } else {
+                    println!(
+                        "id={:#010x} header={header:?} payload={payload:02x?}",
+                        id.get()
+                    );
+                }
                 displayed += 1;
                 if count.is_some_and(|maximum| displayed >= maximum) {
                     return Ok(());

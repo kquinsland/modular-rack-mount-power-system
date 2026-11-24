@@ -103,6 +103,7 @@ dependencies = [
  "pdcan-drivers",
  "pdcan-protocol",
  "pdcan-types",
+ "pdcan-update-receiver",
 ]
 
 [[package]]
@@ -184,7 +185,7 @@ dependencies = [
  "pdcan-drivers",
  "pdcan-protocol",
  "pdcan-types",
- "sha2",
+ "pdcan-update-receiver",
 ]
 
 [[package]]
@@ -1156,6 +1157,17 @@ dependencies = [
 [[package]]
 name = "pdcan-types"
 version = "0.1.0"
+
+[[package]]
+name = "pdcan-update-receiver"
+version = "0.1.0"
+dependencies = [
+ "embedded-storage",
+ "pdcan-core",
+ "pdcan-protocol",
+ "pdcan-types",
+ "sha2",
+]
 
 [[package]]
 name = "pin-project-lite"

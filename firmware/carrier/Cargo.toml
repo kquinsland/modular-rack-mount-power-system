@@ -22,6 +22,7 @@ firmware-bin = [
 ]
 
 [dependencies]
+pdcan-update-receiver = { path = "../crates/pdcan-update-receiver" }
 carrier-power-handoff = { path = "../crates/carrier-power-handoff", optional = true }
 embedded-can = { version = "0.4", optional = true }
 cortex-m = { version = "0.7", features = ["critical-section-single-core"], optional = true }
@@ -98,7 +99,3 @@ bench = false
 
 [dependencies.embedded-storage]
 version = "0.3"
-
-[dependencies.sha2]
-version = "0.11"
-default-features = false

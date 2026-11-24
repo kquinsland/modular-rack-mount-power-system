@@ -4,6 +4,9 @@
 //! PD_ENABLE output latch, and four operation-specific bytes.
 pub const REQUEST_ID: u16 = 0x675;
 pub const RESPONSE_ID: u16 = 0x676;
+/// Isolated bench channel for the aggregate monitor on the single backplane.
+pub const BACKPLANE_REQUEST_ID: u16 = 0x677;
+pub const BACKPLANE_RESPONSE_ID: u16 = 0x678;
 pub const VERSION: u8 = 1;
 pub const STATUS: u8 = 1;
 pub const ON: u8 = 2;
@@ -63,3 +66,6 @@ mod tests {
 /// FD-only 48-byte replies contain signed little-endian i32 fields at offset 12.
 pub const INA_SAMPLE: u8 = 8;
 pub const MODULE_SAMPLE: u8 = 9;
+pub const PDO_SETTINGS: u8 = 10;
+pub const PDO_100W: u8 = 11;
+pub const PDO_100W_UNMARKED: u8 = 12;
