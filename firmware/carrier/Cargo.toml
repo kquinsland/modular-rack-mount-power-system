@@ -6,6 +6,7 @@ rust-version.workspace = true
 build = "build.rs"
 
 [features]
+carrier-warm-update = ["diag-confirm-trial", "dep:carrier-power-handoff", "embassy-stm32/unstable-pac"]
 diag-trial-image = []
 diag-confirm-trial = ["diag-trial-image"]
 default = []
@@ -21,6 +22,7 @@ firmware-bin = [
 ]
 
 [dependencies]
+carrier-power-handoff = { path = "../crates/carrier-power-handoff", optional = true }
 embedded-can = { version = "0.4", optional = true }
 cortex-m = { version = "0.7", features = ["critical-section-single-core"], optional = true }
 cortex-m-rt = { version = "0.7", optional = true }

@@ -11,6 +11,24 @@ use panic_halt as _;
 
 #[entry]
 fn main() -> ! {
+    #[cfg(feature = "carrier-warm-update")]
+    {
+        use embassy_stm32::pac::{GPIOB, RCC, gpio::vals::Moder};
+
+        let cause = RCC.csr2().read();
+        let software_reset = cause.sftrstf()
+            && !cause.pwrrstf()
+            && !cause.oblrstf()
+            && !cause.iwdgrstf()
+            && !cause.wwdgrstf()
+            && !cause.lpwrrstf();
+        if carrier_power_handoff::consume(software_reset) {
+            RCC.gpioenr().modify(|r| r.set_gpioben(true));
+            let _ = RCC.gpioenr().read();
+            GPIOB.bsrr().write(|r| r.set_bs(3, true));
+            GPIOB.moder().modify(|r| r.set_moder(3, Moder::OUTPUT));
+        }
+    }
     let peripherals = embassy_stm32::init(embassy_stm32::Config::default());
     let regions = Flash::new_blocking(peripherals.FLASH).into_blocking_regions();
     let flash = Mutex::<NoopRawMutex, _>::new(RefCell::new(regions.bank1_region));

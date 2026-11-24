@@ -65,6 +65,32 @@ require `--allow-interruption`. A future profile may advertise `live` only after
 its complete activation, trial-boot, failure, and rollback sequence has passed
 profile-specific hardware-in-the-loop continuity testing.
 
+### Carrier warm updates (experimental, opt-in)
+
+Power continuity during activation is **best effort**. A connected load can
+lose power. Schedule activation when the load can tolerate an interruption.
+The carrier continues to advertise `interrupt` and the host requires
+`--allow-interruption`.
+
+Build the carrier bootloader, outgoing diagnostic application, and incoming
+diagnostic application with `carrier-warm-update`. Run these commands from the firmware directory.
+
+```sh
+cargo build --release --target thumbv6m-none-eabi -p pdcan-bootloader --features carrier-warm-update
+cargo build --release --target thumbv6m-none-eabi -p carrier-firmware --bin carrier-diag --features firmware-bin,embedded-can,carrier-warm-update
+```
+
+When an enabled carrier activates a staged image, the outgoing application
+writes a one-shot SRAM marker before requesting a software reset. The
+bootloader checks the reset cause, consumes the marker, and reasserts PB3
+before swapping flash. The incoming application takes over the asserted pin.
+Cold boot and ordinary reset default the module off.
+
+On one carrier at 20 V and 0.50 A, the application changed from 0.1.1 to 0.1.2
+with the load enabled throughout. The scope detected no falling edge through
+19 V and the PD monitor recorded no renegotiation. Higher loads, watchdog
+resets during the handoff, and failed-trial rollback need separate validation.
+
 The bootloader itself is SWD-only. Initial unsigned bundles provide transfer
 integrity, not sender authentication; the artifact reserves Ed25519 algorithm,
 key-ID, and signature fields for later enforcement.

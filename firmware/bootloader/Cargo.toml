@@ -5,7 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 build = "build.rs"
 
+[features]
+carrier-warm-update = ["dep:carrier-power-handoff", "embassy-stm32/unstable-pac"]
+
 [dependencies]
+carrier-power-handoff = { path = "../crates/carrier-power-handoff", optional = true }
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7"
 embassy-boot-stm32 = "0.8"

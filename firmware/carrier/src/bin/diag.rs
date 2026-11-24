@@ -38,7 +38,22 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let mut cfg = embassy_stm32::Config::default();
     cfg.rcc.hsi.as_mut().unwrap().sys_div = HsiSysDiv::DIV2;
     let p = embassy_stm32::init(cfg);
-    let mut enable = Output::new(p.PB3, Level::Low, Speed::Low);
+    #[cfg(feature = "carrier-warm-update")]
+    let initial_level = {
+        use embassy_stm32::pac::{
+            GPIOB,
+            gpio::vals::{Moder, Odr},
+        };
+        if GPIOB.moder().read().moder(3) == Moder::OUTPUT && GPIOB.odr().read().odr(3) == Odr::HIGH
+        {
+            Level::High
+        } else {
+            Level::Low
+        }
+    };
+    #[cfg(not(feature = "carrier-warm-update"))]
+    let initial_level = Level::Low;
+    let mut enable = Output::new(p.PB3, initial_level, Speed::Low);
     #[cfg(feature = "diag-confirm-trial")]
     let mut watchdog = {
         let mut watchdog = embassy_stm32::wdg::IndependentWatchdog::new(p.IWDG, 2_000_000);
@@ -92,11 +107,10 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let mut bus = cfg.into_normal_mode();
     #[cfg(feature = "diag-confirm-trial")]
     let writable = if matches!(boot_state, Ok(embassy_boot_stm32::State::Swap)) {
-        // The diagnostic image uses compiled-in board settings. MOD1 stays
-        // unpowered, so only the always-powered INA is probed during trial.
+        // Validate the inherited enable state without disturbing the PD contract.
         let mut manufacturer = [0; 2];
         let uid = embassy_stm32::uid::uid();
-        let healthy = enable.is_set_low()
+        let healthy = enable.is_set_high() == (initial_level == Level::High)
             && uid != [0; 12]
             && uid != [0xff; 12]
             && carrier_firmware::DESCRIPTOR.validate().is_ok()
@@ -150,6 +164,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
             {
                 if let Ok(id) = pdcan_protocol::ExtendedId::new(id.as_raw())
                     && let Some(frame) = updater.respond(id, packet.data(), || {
+                        #[cfg(not(feature = "carrier-warm-update"))]
                         enable.set_low();
                         boot.mark_updated()
                             .map_err(|_| pdcan_types::UpdateError::Storage)
@@ -164,6 +179,12 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                     if updater.activating() {
                         // Bound ACK drain even when the host disconnects mid-activation.
                         embassy_time::Timer::after_millis(50).await;
+                        #[cfg(feature = "carrier-warm-update")]
+                        if enable.is_set_high() {
+                            // Clear sticky causes before publishing a one-shot update request.
+                            embassy_stm32::pac::RCC.csr2().modify(|r| r.set_rmvf(true));
+                            carrier_power_handoff::request();
+                        }
                         cortex_m::peripheral::SCB::sys_reset();
                     }
                 }
