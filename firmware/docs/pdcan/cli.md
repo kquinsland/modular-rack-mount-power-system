@@ -25,14 +25,235 @@ pdcan scan
 pdcan status 17
 pdcan set-policy 17 --enabled \
   --max-voltage-mv 20000 --max-current-ma 5000 --max-power-mw 100000
-pdcan set-fan 3 0 --duty 70
+pdcan set-fan 3 FAN1 --duty 70
 pdcan bind 17 aabbccddeeff001122334455 0
 pdcan emergency-disable all
 pdcan acknowledge-resolved 17
 ```
 
-Carriers are addressed as nodes, never `NODE.PORT`. Fan IDs are zero-based 0
-and 1 on a backplane. Capability discovery determines whether a command applies.
+Carriers are addressed as nodes, never `NODE.PORT`. Use FAN1 and FAN2 in fan commands. The wire IDs are 0 and 1 respectively. Capability discovery determines whether a command applies.
+
+### Identify a carrier by pressing its button
+
+Run `pdcan listen-button`, then press and release SW1 on the carrier of
+interest. On a Rev A carrier with the switch unpopulated, momentarily bridge
+TP29 to board ground. The command passively waits for one press and prints the
+carrier's STM32 UID and current CAN node ID. Use `--json` for machine-readable
+output. Carrier stable firmware 0.1.19 introduces this event. Holding the
+button produces one event; the input must be released before another press.
+The button identifies a board independently of LED1 and its output policy.
+
+### Survey rack placement
+
+`pdcan topology build --output rack.yaml` scans the bus and walks physical
+slots 1 through 6 on a selected Rev A backplane. If several backplanes reply,
+select one by UID or type `all`. At the prompt for an occupied slot, press the
+carrier button and confirm the displayed UID. On the bench carrier, momentarily
+bridge TP29 to board ground. The wizard uses discovery and unsolicited button
+events; carrier firmware 0.1.19 supports both.
+
+`e` or `empty` records an empty slot. `s` or `skip` preserves its previous
+observation, or leaves a new slot unsurveyed. `undo` revisits the previous slot
+on the current backplane. `finish` goes to the summary and `quit` cancels.
+Confirm the final save to write the host file. Rerun with the same path to
+resurvey. Moving a known UID clears its old claim when you confirm the move.
+The YAML includes the scan snapshot, immutable UIDs, physical slot numbers
+and observation times. `--json` also prints the saved inventory to stdout.
+
+### Hardware maps
+
+Run `pdcan hardware-map` to list the built-in GPIO maps offline. Use
+`pdcan hardware-map 2` to select the map from node 2's advertised role, carrier
+profile and hardware revision. Add `--json` for one JSON object per board.
+On the Rev A backplane, FAN1 is J9 (wire ID 0, supply PWM PA2, tach PB8).
+FAN2 is J11 (wire ID 1, supply PWM PA0, tach PA8). The calibration console
+also accepts the original J9/J11 names. Each selected-channel log entry
+includes its fan label and physical header.
+
+### Persistent settings on the Rev A bench
+
+Use `pdcan scan` for the MCU UID and board descriptor. On the Rev A carrier
+from 0.1.23 and backplane from 0.1.9, `pdcan status NODE` reports live node
+state and board info including firmware version. The status exchange carries
+no UID. Carrier `output_enabled` samples the MOD1 enable GPIO and
+`power_good` samples BUCK_PGOOD (PA8). A negotiated USB voltage can be read
+separately. The backplane has no switched output, so its `output_enabled`
+is false and `power_good` samples PGOOD_12V (PA3). A latched emergency or
+unhealthy configuration sets a fault even when the board keeps answering CAN.
+The carrier uses fixed node 1 and the backplane uses fixed node 2. Use one
+of each on this bus. The bootloader version field is zero because these boards
+cannot read the installed bootloader version through an application interface.
+Both builds use the CONFIG flash partition.
+To reproduce the bench applications, run this from `firmware/`.
+
+```sh
+CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
+  mise exec -- cargo build --locked --release --target thumbv6m-none-eabi \
+  -p carrier-firmware -p backplane-firmware --features firmware-bin,embedded-can,stable-bench \
+  --bin carrier-diag --bin backplane-diag
+```
+
+On a blank carrier, MOD1 starts off. On a blank backplane, both fans start at
+100%. Use the following commands with the bench carrier at node 1 and the
+backplane at node 2.
+
+```sh
+pdcan set-policy 1 --enabled --max-voltage-mv 9000 --max-current-ma 2500 --max-power-mw 18000
+pdcan diag carrier-settings
+pdcan set-fan 2 FAN1 --duty 95
+pdcan diag backplane-settings
+```
+
+The readbacks report the saved settings, generation, and emergency state.
+Use the KM003C to check what MOD1 actually advertises. On cold power-up, the
+carrier checks board health before applying its saved enable and limits.
+Carrier 0.1.21 gives MOD1 120 ms of quiet after switching on its supply.
+A single 250 ms deadline covers startup on that supply, including programming
+and verifying the PDOs. On timeout the carrier drops PD_ENABLE and reports
+NotReady. An explicit enable can retry on the still-powered rack. A
+watchdog reset leaves MOD1 off and drives both fans at full duty on the
+affected board. Each backplane setting is a fixed duty, with FAN1 on J9 and
+FAN2 on J11. Interactive calibration remains temporary.
+
+```sh
+pdcan emergency-disable 1
+pdcan diag carrier-settings
+pdcan acknowledge-resolved 1
+```
+
+Emergency disable persists across power loss. Acknowledging a carrier leaves
+MOD1 off. Acknowledging a backplane leaves both fans at 100%. Send a new
+policy or duty command to resume the desired operation. Older diagnostic
+builds ignore these settings, so disable the carrier before downgrading.
+
+## Passive monitor
+
+`pdcan monitor --format jsonl` writes one JSON object per received SocketCAN frame.
+Use `--count N` to stop after N records. Classic CAN, CAN FD, remote, error and
+unknown frames appear in the same stream. Version 1 includes the interface,
+host receipt time in Unix seconds (`timestamp_s`), numeric identifier, frame
+flags, DLC, payload byte length, and hexadecimal `data`. Recognized frames
+include a `decoded` object. Sensor samples include a `source` label and
+`measurements` in volts, amperes, watts or degrees Celsius. The monitor sends
+no requests. Another client can poll devices that only report on request.
+
+## Backplane fan diagnostics
+
+On the Rev A bench backplane (node 2), `pdcan diag backplane-fan-tach`
+returns rising-edge counts and frequency for J9 and J11 in the latest
+completed one-second window. The sequence identifies repeated reads of one
+window. `max_gap_us` reports the longest interval between GPIO samples.
+The first window is available about a second after application startup.
+
+Diagnostic firmware 0.1.6 supports `pdcan diag fan-duty 85 100` to command
+85% supply duty on J9 and 100% on J11. Values range from 0 to 100. TIM2
+drives the two switched supplies at 50 Hz. Boot and expiry of the 30-second
+override return both headers to continuous 12 V. Use the measured tach
+frequency directly while characterizing a fan. Switching the fan supply
+can create extra tach edges, and conversion to RPM needs the fan's
+pulses-per-revolution value.
+
+### Interactive fan calibration
+
+Power the backplane and run `pdcan diag fan-calibrate` with diagnostic firmware
+0.1.6. The session starts both headers at 100%. Type a fan label and an
+absolute percentage (for example `fan1 0`), then `+`, `-`, or a signed step
+such as `+5`. Each command changes only the selected header. Wait for the
+rotor to come to rest before looking for its start threshold. Once it is
+running, step down to find its lowest sustained setting.
+
+Type `mark first motion`, `mark running steadily`, `mark stalled`, or any
+other observation. The timestamped JSONL log includes the selected header,
+both commanded duties, the text, and a subsequent CAN reading of both tach
+frequencies and the aggregate backplane INA current. `read` takes a sample
+on demand. Allow two seconds after a change for a complete tach window at
+the new duty. Allow longer for spin-up or coast-down.
+
+Type `help` to repeat the startup help, including during an automatic run.
+`save` currently prints a placeholder message for backplane persistence.
+The session log is written automatically.
+
+The tool renews the 30-second override while waiting for input. `quit`,
+end-of-input and Ctrl-C request full duty on both channels. Loss of the host
+allows the firmware override to expire. The log path is printed at startup;
+`--log PATH` selects a new file, and the default directory comes from
+`BENCH_CAPTURE_DIR` or the current directory. Calibration observations do
+not change persistent limits.
+
+### Automatic fan calibration
+
+At the calibration prompt, enter `FAN1 auto` or `FAN2 auto`. This clears the
+selected header's current calibration result and records the reset in the
+session log. The other fan keeps its commanded duty. Each phase prints its
+findings before the next begins.
+
+1. Hold 100% for at least 30 seconds to establish a stable tach reference.
+2. Descend in five percentage point steps until the tach becomes unreliable.
+3. Return to full speed and verify recovery within 10% of the reference
+   (with a 2 Hz tolerance at low speeds). Start up to ten points above the
+   coarse boundary and descend in one-point steps. Repeat three times and
+   report the highest observed running floor.
+4. The fan holds full speed until you type `ready` to confirm you can watch
+   it. Timing begins when the fan drive is switched off. Type `stopped` when
+   the blades stop. Alternatively,
+   `FAN1 auto 12` supplies a previously measured full-speed coast time of 12
+   seconds. The conclusion prints the command for this fan, rounding the
+   spin-down time up to a whole second. Each start trial waits the supplied or measured time plus 25% or two seconds,
+   whichever margin is greater. Try duty directly from rest, first qualifying
+   100%, then searching at one-point resolution for the lowest duty with
+   three successful starts. The search assumes starting gets easier as duty
+   increases.
+
+The diagnostic supplies one-second edge-count windows. A step requires at
+least five consecutive fresh windows, each at least 3 Hz, with limited spread
+and drift. The tool discards the first two seconds after each change and
+reports stale or inadequate sampling as an error. A reported floor is the
+limit of reliable electrical feedback at this PWM frequency. Inspect blade
+motion before adopting it as a physical stall threshold. Startup time in the
+result includes the observation period needed to establish stable feedback.
+
+`abort` returns to the prior manual duties. Normal completion also restores
+those duties. `result` displays the selected header's latest successful
+result, and `quit` retains the session's normal full-speed exit behavior.
+The timestamped JSONL log retains raw samples, duty changes, phase transitions,
+errors, and results. The routine does not persist or enable a startup boost.
+
+## Diagnostic I2C access
+
+The raw `diag i2c` and `diag reg` operations require a raw-access diagnostic
+image. Rev A `stable-bench` firmware filters these requests and the CLI will
+time out. Use its named INA237, MOD1 and settings diagnostics for readback.
+
+Select the local I2C bus with `--node 1` (carrier) or `--node 2` (backplane).
+Supply the peripheral's unshifted 7-bit address for every register operation or
+raw transfer. The scan probes addresses 0x08 through 0x77 with address-only
+writes and reports which ones acknowledge. Limit the range with `--first` and
+`--last`. Scanning leaves module power as configured.
+
+```sh
+pdcan diag i2c scan --node 1
+pdcan diag reg read --node 1 --addr 0x3c 0x115
+pdcan diag reg read --node 2 --addr 0x40 0x3e --count 2
+pdcan diag i2c transfer --node 2 --addr 0x40 --write 0x3e --read 2
+```
+
+Generic register pointers default to one byte. Use `--reg-width 2` for a
+two-byte big-endian pointer. For the carrier's SW3538 at 0x3c, register
+commands take logical register numbers and the firmware manages bank selection
+and protected writes. Use register commands for banked access. Raw writes
+that would change the bank selector are rejected.
+
+`reg write` takes the starting register followed by one or more data bytes.
+`reg update` takes the register, `--mask`, and `--value`. It updates the
+selected bits in a single byte and returns the previous, written, and read-back
+values. Use it on registers with ordinary read/write semantics. A combined
+raw transfer uses a repeated START between the write and read. Transfers allow
+up to 32 bytes in each direction. A peripheral can accept a prefix of a
+multi-byte write before reporting a bus error.
+
+After a lost CAN reply, the CLI requests the cached result. If the node
+has reset or another transaction has displaced the result, it reports an
+unknown outcome. Check the peripheral state before issuing another write.
 
 ## Firmware updates
 
@@ -46,8 +267,11 @@ pdcan firmware abort 17
 ```
 
 `stage` transfers one bundle directly from the host to one node using 48-byte
-chunks, an eight-frame window, and cumulative acknowledgements. It verifies and
-persists staged metadata without resetting. `activate` first reads node status.
+chunks, an eight-frame window, and cumulative acknowledgements. The node writes
+the candidate into the DFU partition and verifies its digest. The current
+diagnostic receiver keeps the staging session in RAM. If the node resets before
+activation, it boots the confirmed image and reports `Idle` with `staged=None`.
+Run `stage` again before activating. `activate` first reads node status.
 If update impact is `interrupt`, the CLI refuses activation unless the operator
 passes `--allow-interruption`. `update` is only stage followed by activate; it
 does not give the backplane control over a carrier.

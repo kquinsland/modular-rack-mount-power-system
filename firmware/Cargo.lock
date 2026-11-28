@@ -92,15 +92,18 @@ dependencies = [
  "cortex-m",
  "cortex-m-rt",
  "embassy-boot-stm32",
+ "embassy-embedded-hal",
  "embassy-executor",
  "embassy-stm32",
  "embassy-sync",
  "embassy-time",
+ "embedded-can",
  "panic-halt",
  "pdcan-core",
  "pdcan-drivers",
  "pdcan-protocol",
  "pdcan-types",
+ "pdcan-update-receiver",
 ]
 
 [[package]]
@@ -167,18 +170,30 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 name = "carrier-firmware"
 version = "0.1.0"
 dependencies = [
+ "carrier-power-handoff",
  "cortex-m",
  "cortex-m-rt",
  "embassy-boot-stm32",
+ "embassy-embedded-hal",
  "embassy-executor",
  "embassy-stm32",
  "embassy-sync",
  "embassy-time",
+ "embedded-can",
+ "embedded-storage",
  "panic-halt",
  "pdcan-core",
  "pdcan-drivers",
  "pdcan-protocol",
  "pdcan-types",
+ "pdcan-update-receiver",
+]
+
+[[package]]
+name = "carrier-power-handoff"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
 ]
 
 [[package]]
@@ -774,6 +789,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
+name = "errno"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -865,6 +890,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "getrandom"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -949,6 +985,12 @@ name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litrs"
@@ -1079,9 +1121,13 @@ dependencies = [
  "pdcan-protocol",
  "pdcan-sim",
  "pdcan-types",
+ "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sha2",
+ "signal-hook",
  "socketcan",
+ "tempfile",
  "thiserror",
 ]
 
@@ -1097,6 +1143,7 @@ dependencies = [
 name = "pdcan-bootloader"
 version = "0.1.0"
 dependencies = [
+ "carrier-power-handoff",
  "cortex-m",
  "cortex-m-rt",
  "embassy-boot-stm32",
@@ -1117,7 +1164,9 @@ name = "pdcan-drivers"
 version = "0.1.0"
 dependencies = [
  "embedded-hal-async",
+ "embedded-storage",
  "futures-lite",
+ "pdcan-protocol",
  "pdcan-types",
 ]
 
@@ -1142,6 +1191,17 @@ dependencies = [
 [[package]]
 name = "pdcan-types"
 version = "0.1.0"
+
+[[package]]
+name = "pdcan-update-receiver"
+version = "0.1.0"
+dependencies = [
+ "embedded-storage",
+ "pdcan-core",
+ "pdcan-protocol",
+ "pdcan-types",
+ "sha2",
+]
 
 [[package]]
 name = "pin-project-lite"
@@ -1181,6 +1241,12 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "r-efi"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rand_core"
@@ -1253,10 +1319,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ryu"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "schemars"
@@ -1365,6 +1450,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_yaml_ng"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
+]
+
+[[package]]
 name = "sha2"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1389,6 +1487,26 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "signal-hook"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2a0c28ca5908dbdbcd52e6fdaa00358ab88637f8ab33e1f188dd510eb44b53d"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
 
 [[package]]
 name = "signature"
@@ -1498,6 +1616,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom",
+ "once_cell",
+ "rustix",
+ "windows-sys",
 ]
 
 [[package]]
@@ -1644,6 +1775,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
+
+[[package]]
 name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1719,6 +1856,8 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "embassy-boot",
+ "embedded-storage",
  "pdcan-artifact",
  "pdcan-protocol",
  "pdcan-types",

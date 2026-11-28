@@ -6,12 +6,21 @@ rust-version.workspace = true
 build = "build.rs"
 
 [features]
+stable-bench = ["persistent-settings"]
+persistent-settings = ["diag-loaded-update", "embassy-stm32/unstable-pac"]
+rate-control = []
+rate-4m = []
+rate-8m = []
 default = []
+diag-trial-image = []
+diag-loaded-update = ["diag-trial-image"]
+diag-watchdog-fans = ["diag-loaded-update", "embassy-stm32/unstable-pac"]
 firmware-bin = [
     "dep:cortex-m",
     "dep:cortex-m-rt",
     "dep:embassy-boot-stm32",
     "dep:embassy-executor",
+    "dep:embassy-embedded-hal",
     "dep:embassy-stm32",
     "dep:embassy-sync",
     "dep:embassy-time",
@@ -19,6 +28,9 @@ firmware-bin = [
 ]
 
 [dependencies]
+pdcan-update-receiver = { path = "../crates/pdcan-update-receiver" }
+embedded-can = { version = "0.4", optional = true }
+embassy-embedded-hal = { version = "0.6", optional = true }
 cortex-m = { version = "0.7", features = ["critical-section-single-core"], optional = true }
 cortex-m-rt = { version = "0.7", optional = true }
 embassy-boot-stm32 = { version = "0.8", optional = true }
@@ -39,5 +51,48 @@ required-features = ["firmware-bin"]
 test = false
 bench = false
 
+[[bin]]
+name = "pa1-level-test"
+path = "src/pa1_level_test.rs"
+required-features = ["firmware-bin"]
+test = false
+bench = false
+
+[[bin]]
+name = "boot-sensor-test"
+path = "src/boot_sensor_test.rs"
+required-features = ["firmware-bin", "embassy-stm32/unstable-pac"]
+test = false
+bench = false
+
+[[bin]]
+name = "fdcan-loopback-test"
+path = "src/fdcan_loopback_test.rs"
+required-features = ["firmware-bin", "embedded-can"]
+test = false
+bench = false
+
+[[bin]]
+name = "j7-can-test"
+path = "src/j7_can_test.rs"
+required-features = ["firmware-bin", "embedded-can"]
+test = false
+bench = false
+
 [lints]
 workspace = true
+
+
+[[bin]]
+name = "backplane-diag"
+path = "src/bin/diag.rs"
+required-features = ["firmware-bin", "embedded-can"]
+test = false
+bench = false
+
+[[bin]]
+name = "backplane-can-rate-trial"
+path = "src/bin/can_rate_trial.rs"
+required-features = ["firmware-bin", "embedded-can", "embassy-stm32/unstable-pac"]
+test = false
+bench = false

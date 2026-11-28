@@ -35,9 +35,14 @@ impl Config {
         }
         // Datasheet equation:
         // SHUNT_CAL = 819.2e6 * CURRENT_LSB[A] * RSHUNT[ohm].
+        // ADCRANGE=1 uses a four-times smaller shunt-voltage LSB.
+        let coefficient = match self.adc_range {
+            AdcRange::Wide => 8_192,
+            AdcRange::Narrow => 32_768,
+        };
         let numerator = u64::from(self.current_lsb_microamps)
             .checked_mul(u64::from(self.shunt_microohms))
-            .and_then(|value| value.checked_mul(8_192))
+            .and_then(|value| value.checked_mul(coefficient))
             .ok_or(ConfigError::CalibrationOutOfRange)?;
         let rounded = numerator
             .checked_add(5_000_000)
@@ -297,7 +302,7 @@ mod tests {
             adc_range: AdcRange::Narrow,
             adc_config: 0xFB68,
         };
-        assert_eq!(backplane.shunt_calibration(), Ok(819));
+        assert_eq!(backplane.shunt_calibration(), Ok(3_277));
     }
 
     #[test]

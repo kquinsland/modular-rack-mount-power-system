@@ -40,8 +40,11 @@ load conditions, instrument setup, measured result, and pass/fail rationale.
 
 ## Backplane
 
-- [ ] Confirm NeoPixel data is PA1 and validate waveform timing, reset interval,
-  startup-off behavior, and electrical levels.
+Rev A LED1 is unavailable as a status indicator. On two backplanes, PA1
+reached 1.56 V with LED1 installed. On the reworked board it reached 3.34 V
+after removal. The cause remains unresolved. Use CAN discovery and advancing
+uptime to check firmware liveness.
+
 - [ ] Confirm fan 0 PWM/tach is PA2/PB8 and fan 1 PWM/tach is PA0/PA8.
 - [ ] Validate 3-wire fan supply-PWM polarity/frequency, tach scaling, startup,
   stall detection, and the pair's combined load on the 1 A 12 V rail.
@@ -61,7 +64,8 @@ load conditions, instrument setup, measured result, and pass/fail rationale.
   remains low after reset, corrupt configuration, emergency, or unrecoverable
   fault.
 - [ ] Confirm PA15 `PD_PGOOD`, PC6 `PD_IRQ`, PA8 `BUCK_PGOOD`, PB5 INA alert,
-  PC15 user button, and PB8 NeoPixel against the production board.
+  and PC15 user button against the production board. Rev A LED1 on PB8 is
+  excluded from bring-up.
 - [ ] Confirm I2C1 PB6/PB7 reaches only the local INA237 and SW3538 circuitry;
   inject stuck SDA/SCL and verify bounded recovery or safe disable.
 - [ ] Validate the 6 mOhm INA237 configuration across output operating range and

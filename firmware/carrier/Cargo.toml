@@ -6,6 +6,25 @@ rust-version.workspace = true
 build = "build.rs"
 
 [features]
+diag-startup-trace = ["stable-bench"]
+stable-bench = ["persistent-settings"]
+persistent-settings = ["diag-policy-recovery", "dep:embassy-embedded-hal"]
+rate-control = []
+rate-4m = []
+rate-8m = []
+# Bench-only trial image for observing loaded IWDG rollback.
+diag-watchdog-trial = ["carrier-warm-update"]
+# Confirmable fault-injection images for tests on an isolated, loaded carrier.
+diag-watchdog-running = ["diag-policy-recovery"]
+diag-watchdog-stale-marker = ["diag-watchdog-running"]
+diag-policy-recovery = ["diag-recovery-test"]
+diag-policy-9v = ["diag-policy-recovery"]
+diag-recovery-test = ["diag-irq-test", "pdcan-drivers/recovery-observer"]
+diag-irq-test = ["diag-port-transitions", "embassy-stm32/exti"]
+diag-port-transitions = ["carrier-warm-update"]
+carrier-warm-update = ["diag-confirm-trial", "dep:carrier-power-handoff", "embassy-stm32/unstable-pac"]
+diag-trial-image = []
+diag-confirm-trial = ["diag-trial-image"]
 default = []
 firmware-bin = [
     "dep:cortex-m",
@@ -19,6 +38,10 @@ firmware-bin = [
 ]
 
 [dependencies]
+embassy-embedded-hal = {version="0.6", optional=true}
+pdcan-update-receiver = { path = "../crates/pdcan-update-receiver" }
+carrier-power-handoff = { path = "../crates/carrier-power-handoff", optional = true }
+embedded-can = { version = "0.4", optional = true }
 cortex-m = { version = "0.7", features = ["critical-section-single-core"], optional = true }
 cortex-m-rt = { version = "0.7", optional = true }
 embassy-boot-stm32 = { version = "0.8", optional = true }
@@ -41,3 +64,69 @@ bench = false
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "carrier-led-test"
+path = "src/bin/led_test.rs"
+required-features = ["firmware-bin"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-pd-enable-test"
+path = "src/bin/pd_enable_test.rs"
+required-features = ["firmware-bin"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-ina237-test"
+path = "src/bin/ina237_test.rs"
+required-features = ["firmware-bin"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-can-fd-test"
+path = "src/bin/can_fd_test.rs"
+required-features = ["firmware-bin", "embedded-can"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-pd-port-test"
+path = "src/bin/pd_port_test.rs"
+required-features = ["firmware-bin"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-pd-cycle-test"
+path = "src/bin/pd_cycle_test.rs"
+required-features = ["firmware-bin"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-diag"
+path = "src/bin/diag.rs"
+required-features = ["firmware-bin", "embedded-can"]
+test = false
+bench = false
+
+[dependencies.embedded-storage]
+version = "0.3"
+
+[[bin]]
+name = "carrier-can-rate-trial"
+path = "src/bin/can_rate_trial.rs"
+required-features = ["firmware-bin", "embedded-can", "embassy-stm32/unstable-pac"]
+test = false
+bench = false
+
+[[bin]]
+name = "carrier-button-trial"
+path = "src/bin/button_trial.rs"
+required-features = ["firmware-bin", "embedded-can"]
+test = false
+bench = false

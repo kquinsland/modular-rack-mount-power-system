@@ -19,7 +19,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     // low until policy restoration, hardware checks, and startup staggering all
     // complete.
     let _pd_enable = Output::new(peripherals.PB3, Level::Low, Speed::Low);
-    let _status_led = Output::new(peripherals.PB8, Level::Low, Speed::VeryHigh);
+    // Leave PB8 undriven while the Rev A status LED is out of service.
 
     let regions = Flash::new_blocking(peripherals.FLASH).into_blocking_regions();
     let flash = Mutex::<NoopRawMutex, _>::new(RefCell::new(regions.bank1_region));

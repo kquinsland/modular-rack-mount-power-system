@@ -10,6 +10,7 @@ slsa = true
 lockfile_platforms = ["macos-arm64", "linux-x64", "linux-arm64"]
 
 [env]
+_.path = ["{{config_root}}/firmware/target/debug"]
 GH_REPO = "kquinsland/modular-rack-mount-power-system"
 
 [settings.python]
@@ -41,9 +42,12 @@ ripgrep = "15.2.0"
 
 pinact = "5.0.2"
 
-"github:probe-rs/probe-rs" = "0.32.0"
+"github:probe-rs/probe-rs" = { version = "0.32.0", matching = "probe-rs-tools" }
+
+
 # Docs
 rumdl = "v0.3.4"
+
 
 [tasks."firmware:check"]
 description = "Check host crates and all Generation-2 firmware images"
@@ -78,3 +82,7 @@ run = "site/scripts/validate.sh"
 [tasks."worklog:new"]
 description = "Create a worklog page bundle under YYYY/MM/DD - Summary"
 run = "site/scripts/new-worklog.sh"
+
+[tasks."bench:dashboard"]
+description = "View live CAN frames and bench measurements on localhost"
+run = ["(cd firmware && cargo build --locked -p pdcan)", "uv run scripts/bench_dashboard.py"]

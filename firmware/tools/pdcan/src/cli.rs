@@ -55,7 +55,7 @@ pub struct NetworkArgs {
 }
 
 impl NetworkArgs {
-    fn append_to(&self, arguments: &mut Vec<String>) {
+    pub(super) fn append_to(&self, arguments: &mut Vec<String>) {
         arguments.extend(["--interface".into(), self.interface.clone()]);
         arguments.extend(["--requester".into(), self.requester.to_string()]);
         arguments.extend(["--timeout-ms".into(), self.timeout_ms.to_string()]);
@@ -76,21 +76,29 @@ impl NetworkArgs {
 
 #[derive(Debug, Subcommand, CommandSchema)]
 pub enum Commands {
-    /// Display valid CAN-FD frames until interrupted.
+    /// Control one diagnostic carrier on an isolated bench CAN bus.
+    Diag(DiagArgs),
+    /// Passively monitor CAN traffic as decoded text or raw and decoded JSON Lines.
     Monitor(MonitorArgs),
     /// Decode one 29-bit PDCAN identifier without accessing CAN.
     DecodeId(DecodeIdArgs),
+    /// Show known GPIO and connector maps, or look up one node by its discovered hardware identity.
+    HardwareMap(HardwareMapArgs),
     /// Discover commissioned and uncommissioned nodes.
     Scan(ScanArgs),
     /// Discover one commissioned node and print its identity.
     Info(InfoArgs),
+    /// Survey physical carrier placement and export a host-owned inventory.
+    Topology(TopologyArgs),
+    /// Wait for a carrier button press and print its hardware UID.
+    ListenButton(ListenButtonArgs),
     /// Ask a physical node to display its identify LED pattern.
     Identify(IdentifyArgs),
     /// Persist a Node ID for a UID.
     Assign(AssignArgs),
     /// Clear the persisted Node ID for a UID.
     ClearNode(ClearNodeArgs),
-    /// Request current state and identity from a node.
+    /// Request live state, board descriptor and versions. Use info or scan for the MCU UID.
     Status(StatusArgs),
     /// Change a carrier's persisted output and optional USB-PD policy.
     SetPolicy(SetPolicyArgs),
@@ -113,8 +121,12 @@ pub enum Commands {
 impl Commands {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
         match self {
+            Self::Diag(args) => args.run(network),
             Self::Monitor(args) => args.run(network),
             Self::DecodeId(args) => args.run(network),
+            Self::HardwareMap(args) => args.run(network),
+            Self::Topology(args) => args.run(network),
+            Self::ListenButton(args) => args.run(network),
             Self::Scan(args) => args.run(network),
             Self::Info(args) => args.run(network),
             Self::Identify(args) => args.run(network),
@@ -135,7 +147,10 @@ impl Commands {
 
 #[derive(Debug, Args)]
 pub struct MonitorArgs {
-    /// Stop after this many valid frames.
+    /// Output format. JSONL includes raw classic and FD frames even when decoding is unavailable.
+    #[arg(long, value_parser = ["text", "jsonl"], default_value = "text")]
+    format: String,
+    /// Stop after this many displayed frames.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     count: Option<u64>,
 }
@@ -143,7 +158,7 @@ pub struct MonitorArgs {
 #[schema_handler(run)]
 impl MonitorArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
-        let mut arguments = vec!["monitor".into()];
+        let mut arguments = vec!["monitor".into(), "--format".into(), self.format];
         if let Some(count) = self.count {
             arguments.extend(["--count".into(), count.to_string()]);
         }
@@ -161,6 +176,82 @@ pub struct DecodeIdArgs {
 impl DecodeIdArgs {
     fn run(self, _network: &NetworkArgs) -> CliResult<()> {
         decode_id_command(&[self.id])
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct HardwareMapArgs {
+    /// Optional live node ID. Omit to list known board variants offline.
+    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
+    node: Option<u8>,
+}
+
+#[schema_handler(run)]
+impl HardwareMapArgs {
+    fn run(self, network: &NetworkArgs) -> CliResult<()> {
+        if let Some(node) = self.node {
+            network.execute(vec!["hardware-map".into(), node.to_string()])
+        } else {
+            for board in pdcan_types::hardware::BOARDS {
+                crate::print_hardware_map(board, network.json, None);
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Args, CommandSchema)]
+pub struct TopologyArgs {
+    #[command(subcommand)]
+    command: TopologyCommand,
+}
+
+#[derive(Debug, Subcommand, CommandSchema)]
+enum TopologyCommand {
+    /// Walk physical slots with carrier button presses, empty declarations and skips.
+    Build(TopologyBuild),
+}
+
+impl TopologyArgs {
+    fn run(self, network: &NetworkArgs) -> CliResult<()> {
+        match self.command {
+            TopologyCommand::Build(args) => args.run(network),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct TopologyBuild {
+    /// YAML inventory to create or resurvey.
+    #[arg(long, default_value = "rack.yaml")]
+    output: PathBuf,
+}
+
+#[schema_handler(run)]
+impl TopologyBuild {
+    fn run(self, network: &NetworkArgs) -> CliResult<()> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux::topology::build(network, &self.output)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (network, self);
+            Err("topology discovery requires Linux SocketCAN".into())
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct ListenButtonArgs {}
+#[schema_handler(run)]
+impl ListenButtonArgs {
+    #[expect(
+        clippy::unused_self,
+        reason = "clap-schema requires an instance command handler"
+    )]
+    fn run(self, network: &NetworkArgs) -> CliResult<()> {
+        network.execute(vec!["listen-button".into()])
     }
 }
 
@@ -310,12 +401,27 @@ pub struct SetFanArgs {
     /// Backplane Node ID (1 through 254).
     #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
     node: u8,
-    /// Zero-based fan index (0 or 1).
-    #[arg(value_parser = clap::value_parser!(u8).range(0..=1))]
+    /// FAN1 or FAN2. The corresponding wire IDs 0 and 1 are also accepted.
+    #[arg(value_parser = parse_fan)]
     fan: u8,
     /// PWM duty percent for the 3-wire fan supply.
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
     duty: u8,
+}
+
+fn parse_fan(text: &str) -> Result<u8, String> {
+    let fans = &pdcan_types::hardware::backplane_rev_a::FANS;
+    if let Some(index) = fans
+        .iter()
+        .position(|fan| fan.label.eq_ignore_ascii_case(text))
+    {
+        return u8::try_from(index).map_err(|_| "invalid fan map index".into());
+    }
+    text.parse::<u8>()
+        .ok()
+        .and_then(|n| pdcan_types::FanId::new(n).ok())
+        .map(pdcan_types::FanId::get)
+        .ok_or_else(|| format!("unknown fan {text:?}; use FAN1 or FAN2 (wire IDs 0 or 1)"))
 }
 
 #[schema_handler(run)]
@@ -635,5 +741,85 @@ mod tests {
         assert!(help.contains("firmware"));
         assert!(!help.contains("NODE.PORT"));
         assert!(!help.contains("backpack"));
+    }
+}
+
+#[derive(Debug, Args, CommandSchema)]
+#[command(
+    subcommand_precedence_over_arg = true,
+    args_conflicts_with_subcommands = true,
+    arg_required_else_help = true
+)]
+pub struct DiagArgs {
+    #[command(subcommand)]
+    bus: Option<DiagSubcommand>,
+    /// Volatile carrier or MOD1 operation. Restore reinstates saved voltage options.
+    #[arg(value_parser = ["status", "on", "off", "identity", "module-status", "pdo-settings", "pdo-100w", "pdo-100w-unmarked", "five-volts", "restore", "port-controls", "cc-undrive", "fixed-5v", "typec-only", "port-restore", "typec-limit", "typec-1500", "typec-3000", "usb-c-path", "usb-c-ignore-no-load", "ina-sample", "backplane-ina-sample", "backplane-fan-tach", "module-sample", "carrier-settings", "backplane-settings"])]
+    operation: Option<String>,
+}
+
+#[derive(Debug, Subcommand, CommandSchema)]
+enum DiagSubcommand {
+    #[command(flatten)]
+    Bus(crate::bus_cli::BusCommands),
+    /// Set FAN1 and FAN2 supply duty for 30 seconds on the diagnostic backplane.
+    FanDuty(FanDutyArgs),
+    /// Interactively step either fan and log blade observations, tach, and input current.
+    FanCalibrate(FanCalibrateArgs),
+}
+
+#[derive(Debug, Args)]
+struct FanCalibrateArgs {
+    /// New JSONL file for this session (defaults to `BENCH_CAPTURE_DIR` or the current directory).
+    #[arg(long)]
+    log: Option<PathBuf>,
+}
+#[schema_handler(run)]
+impl FanCalibrateArgs {
+    fn run(self, network: &NetworkArgs) -> CliResult<()> {
+        #[cfg(target_os = "linux")]
+        return crate::linux::calibrate_fans(network, self.log.as_deref());
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = network;
+            Err(CliError::Transport(
+                "fan calibration requires Linux SocketCAN".into(),
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct FanDutyArgs {
+    #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
+    fan1: u8,
+    #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
+    fan2: u8,
+}
+#[schema_handler(run)]
+impl FanDutyArgs {
+    fn run(self, network: &NetworkArgs) -> CliResult<()> {
+        network.execute(vec![
+            "diag".into(),
+            "fan-duty".into(),
+            self.fan1.to_string(),
+            self.fan2.to_string(),
+        ])
+    }
+}
+#[schema_handler(run)]
+impl DiagArgs {
+    fn run(self, network: &NetworkArgs) -> CliResult<()> {
+        if let Some(bus) = self.bus {
+            return match bus {
+                DiagSubcommand::Bus(bus) => bus.run(network),
+                DiagSubcommand::FanDuty(args) => args.run(network),
+                DiagSubcommand::FanCalibrate(args) => args.run(network),
+            };
+        }
+        network.execute(vec![
+            "diag".into(),
+            self.operation.ok_or("missing diagnostic operation")?,
+        ])
     }
 }

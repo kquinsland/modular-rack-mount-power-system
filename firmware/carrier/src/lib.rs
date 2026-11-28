@@ -1,50 +1,14 @@
 #![no_std]
 
 use pdcan_drivers::ina237::{AdcRange, Config as Ina237Config};
-use pdcan_types::{
-    CapabilityFlags, CarrierProfile, HardwareRevision, NodeDescriptor, NodeRole, PdLimits,
-    UpdateImpact,
-};
+use pdcan_types::{CapabilityFlags, NodeDescriptor, PdLimits, UpdateImpact};
 
 pub const MCU: &str = "STM32C092GCU6";
 pub const CAN_NOMINAL_BITRATE: u32 = 500_000;
 pub const CAN_DATA_BITRATE: u32 = 2_000_000;
 pub const PARTITION_LAYOUT_VERSION: u8 = 1;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GpioPort {
-    A,
-    B,
-    C,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Pin {
-    pub port: GpioPort,
-    pub number: u8,
-}
-
-impl Pin {
-    pub const fn new(port: GpioPort, number: u8) -> Self {
-        Self { port, number }
-    }
-}
-
-pub mod pins {
-    use super::{GpioPort, Pin};
-
-    pub const USER_BUTTON: Pin = Pin::new(GpioPort::C, 15);
-    pub const CAN_RX: Pin = Pin::new(GpioPort::B, 0);
-    pub const CAN_TX: Pin = Pin::new(GpioPort::B, 1);
-    pub const BUCK_POWER_GOOD: Pin = Pin::new(GpioPort::A, 8);
-    pub const PD_IRQ: Pin = Pin::new(GpioPort::C, 6);
-    pub const PD_POWER_GOOD: Pin = Pin::new(GpioPort::A, 15);
-    pub const PD_ENABLE: Pin = Pin::new(GpioPort::B, 3);
-    pub const INA_ALERT: Pin = Pin::new(GpioPort::B, 5);
-    pub const I2C_SCL: Pin = Pin::new(GpioPort::B, 6);
-    pub const I2C_SDA: Pin = Pin::new(GpioPort::B, 7);
-    pub const LED_DATA: Pin = Pin::new(GpioPort::B, 8);
-}
+pub use pdcan_types::hardware::{GpioPort, Pin, SW3538 as HARDWARE, sw3538_rev_a as pins};
 
 pub const CAPABILITIES: CapabilityFlags = CapabilityFlags::FIRMWARE_UPDATE
     .union(CapabilityFlags::SWITCHABLE_OUTPUT)
@@ -55,9 +19,9 @@ pub const CAPABILITIES: CapabilityFlags = CapabilityFlags::FIRMWARE_UPDATE
     .union(CapabilityFlags::USER_BUTTON);
 
 pub const DESCRIPTOR: NodeDescriptor = NodeDescriptor {
-    role: NodeRole::Carrier,
-    carrier_profile: Some(CarrierProfile::Sw3538),
-    hardware_revision: HardwareRevision::REV_A,
+    role: HARDWARE.role,
+    carrier_profile: HARDWARE.profile,
+    hardware_revision: HARDWARE.revision,
     capabilities: CAPABILITIES,
     update_impact: UpdateImpact::Interrupt,
     output_count: 1,
@@ -83,7 +47,10 @@ mod tests {
     #[test]
     fn current_carrier_is_explicitly_interrupt_update_capable() {
         assert_eq!(DESCRIPTOR.validate(), Ok(DESCRIPTOR));
-        assert_eq!(DESCRIPTOR.carrier_profile, Some(CarrierProfile::Sw3538));
+        assert_eq!(
+            DESCRIPTOR.carrier_profile,
+            Some(pdcan_types::CarrierProfile::Sw3538)
+        );
         assert_eq!(DESCRIPTOR.update_impact, UpdateImpact::Interrupt);
         assert!(CAPABILITIES.contains(CapabilityFlags::FIRMWARE_UPDATE));
     }
@@ -104,3 +71,4 @@ mod tests {
         assert_eq!(INA237_CONFIG.adc_range, AdcRange::Wide);
     }
 }
+pub mod update;

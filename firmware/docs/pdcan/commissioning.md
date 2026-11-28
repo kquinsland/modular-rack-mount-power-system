@@ -1,5 +1,12 @@
 # Node Commissioning and Carrier Binding
 
+The stable Rev A bench images currently use fixed node IDs 1 (carrier) and
+2 (backplane). They support UID discovery. Carrier 0.1.19 also announces its
+UID when SW1 is pressed; run `pdcan listen-button` to receive that event.
+UID-based address assignment, conflict handling, and persistent slot binding
+described below are protocol designs and simulator behaviors. The flashed
+bench images do not yet implement them.
+
 Every STM32 supplies an immutable 96-bit UID. A commissioned node additionally
 stores one mutable Node ID from 1 through 254. Node 0 is reserved for broadcast;
 255 is invalid.
@@ -25,6 +32,12 @@ traffic, remains safe, and continues commissioning traffic so the conflict can
 be corrected.
 
 ## Optional carrier binding
+
+Rev A has no electrical slot ID. Moving a carrier on the same bus can leave
+both UIDs and the complete discovery list unchanged. Any recorded slot is
+the operator's last declaration. A button press confirms the identity of
+the carrier being handled; the operator supplies the backplane and physical
+slot. A reboot or temporary absence alone gives no evidence of a move.
 
 A carrier may persist `{backplane_uid, slot_index}` as descriptive metadata:
 

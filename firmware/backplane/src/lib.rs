@@ -1,48 +1,14 @@
 #![no_std]
 
 use pdcan_drivers::ina237::{AdcRange, Config as Ina237Config};
-use pdcan_types::{CapabilityFlags, HardwareRevision, NodeDescriptor, NodeRole, UpdateImpact};
+use pdcan_types::{CapabilityFlags, NodeDescriptor, UpdateImpact};
 
 pub const MCU: &str = "STM32C092GCU6";
 pub const CAN_NOMINAL_BITRATE: u32 = 500_000;
 pub const CAN_DATA_BITRATE: u32 = 2_000_000;
 pub const PARTITION_LAYOUT_VERSION: u8 = 1;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GpioPort {
-    A,
-    B,
-    C,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Pin {
-    pub port: GpioPort,
-    pub number: u8,
-}
-
-impl Pin {
-    pub const fn new(port: GpioPort, number: u8) -> Self {
-        Self { port, number }
-    }
-}
-
-pub mod pins {
-    use super::{GpioPort, Pin};
-
-    pub const FAN_1_PWM: Pin = Pin::new(GpioPort::A, 2);
-    pub const FAN_1_TACH: Pin = Pin::new(GpioPort::B, 8);
-    pub const FAN_2_PWM: Pin = Pin::new(GpioPort::A, 0);
-    pub const FAN_2_TACH: Pin = Pin::new(GpioPort::A, 8);
-    pub const LED_DATA: Pin = Pin::new(GpioPort::A, 1);
-    pub const TWELVE_VOLT_POWER_GOOD: Pin = Pin::new(GpioPort::A, 3);
-    pub const INA_ALERT: Pin = Pin::new(GpioPort::A, 4);
-    pub const I2C_SDA: Pin = Pin::new(GpioPort::A, 6);
-    pub const I2C_SCL: Pin = Pin::new(GpioPort::A, 7);
-    pub const CAN_RX: Pin = Pin::new(GpioPort::B, 0);
-    pub const CAN_TX: Pin = Pin::new(GpioPort::B, 1);
-    pub const DS18B20_DATA: Pin = Pin::new(GpioPort::A, 15);
-}
+pub use pdcan_types::hardware::{BACKPLANE as HARDWARE, GpioPort, Pin, backplane_rev_a as pins};
 
 pub const CAPABILITIES: CapabilityFlags = CapabilityFlags::FIRMWARE_UPDATE
     .union(CapabilityFlags::FAN_CONTROL)
@@ -52,9 +18,9 @@ pub const CAPABILITIES: CapabilityFlags = CapabilityFlags::FIRMWARE_UPDATE
     .union(CapabilityFlags::AGGREGATE_POWER);
 
 pub const DESCRIPTOR: NodeDescriptor = NodeDescriptor {
-    role: NodeRole::Backplane,
-    carrier_profile: None,
-    hardware_revision: HardwareRevision::REV_A,
+    role: HARDWARE.role,
+    carrier_profile: HARDWARE.profile,
+    hardware_revision: HARDWARE.revision,
     capabilities: CAPABILITIES,
     update_impact: UpdateImpact::Interrupt,
     output_count: 0,
@@ -84,6 +50,28 @@ mod tests {
     }
 
     #[test]
+    fn host_selects_the_map_only_for_the_advertised_variant() {
+        use pdcan_types::{CarrierProfile, HardwareRevision, hardware::for_descriptor};
+        let map = for_descriptor(DESCRIPTOR).unwrap();
+        assert_eq!(map.fans[0].connector, "J9");
+        assert_eq!(map.fans[1].connector, "J11");
+        assert!(
+            for_descriptor(NodeDescriptor {
+                hardware_revision: HardwareRevision::SIMULATOR,
+                ..DESCRIPTOR
+            })
+            .is_none()
+        );
+        assert!(
+            for_descriptor(NodeDescriptor {
+                carrier_profile: Some(CarrierProfile::Basic),
+                ..DESCRIPTOR
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
     fn pin_contract_matches_the_newest_production_netlist() {
         assert_eq!(pins::CAN_RX, Pin::new(GpioPort::B, 0));
         assert_eq!(pins::CAN_TX, Pin::new(GpioPort::B, 1));
@@ -97,7 +85,7 @@ mod tests {
 
     #[test]
     fn aggregate_ina237_configuration_matches_the_one_milliohm_shunt() {
-        assert_eq!(INA237_CONFIG.shunt_calibration(), Ok(819));
+        assert_eq!(INA237_CONFIG.shunt_calibration(), Ok(3_277));
         assert_eq!(INA237_CONFIG.adc_range, AdcRange::Narrow);
     }
 }
