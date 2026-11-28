@@ -1,0 +1,26 @@
+:root {color-scheme:dark; font:15px/1.4 "IBM Plex Sans",system-ui,sans-serif; color:#e9eff4; background:#10161a}
+* {box-sizing:border-box}
+body {max-width:1500px; margin:auto; padding:0 clamp(12px,3vw,46px) 30px}
+header,.section-head,.toolbar {display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap}
+header {padding:20px 0; border-bottom:1px solid #344149}
+h1,h2 {margin:0; font-weight:600; letter-spacing:-.03em}
+h1 {font-size:1.65rem} h2 {font-size:1.15rem}
+#status,small, label {color:#aabac4; font-size:.88rem}
+button,select,input {font:inherit; color:#ebf3f7; background:#253138; border:1px solid #52606a; border-radius:4px; padding:5px 9px}
+button,select {cursor:pointer} button:hover {background:#32434d}
+button:focus-visible,select:focus-visible,input:focus-visible {outline:2px solid #7dd7c4}
+main>section {margin-top:16px} #charts {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px}
+article,main>section:not(#charts) {background:#172026; border:1px solid #334149; border-radius:5px; padding:14px; min-width:0}
+.chart {width:100%; height:150px; display:block; margin:8px 0; cursor:crosshair}
+.legend {display:flex; flex-wrap:wrap; gap:4px 14px; min-height:24px}
+.reading {border-left:3px solid; padding-left:6px; font-size:.82rem}
+.reading small {display:block; font-size:.74rem} .stale {opacity:.6}
+.section-head {margin-bottom:10px} .scroll {overflow:auto; max-height:460px}
+table {border-collapse:separate; border-spacing:0; width:100%; text-align:left; font:12px/1.5 "IBM Plex Mono",ui-monospace,monospace}
+th,td {vertical-align:top; padding:4px 8px; border-bottom:1px solid #2b3941}
+th {background:#202c33; position:sticky; top:0; color:#bbd1d8}
+td {overflow-wrap:anywhere} td:nth-child(-n+5) {white-space:nowrap}
+td:nth-child(6) {min-width:10em; max-width:27em} td:last-child {min-width:14em}
+#markers {font-size:.87rem; color:#bccbd2; max-height:130px; overflow:auto}
+#markers p {margin:3px 0} #markers time {font-variant-numeric:tabular-nums; margin-right:10px}
+@media(max-width:760px) {#charts {grid-template-columns:1fr} header {gap:8px}}

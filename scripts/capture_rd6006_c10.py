@@ -13,6 +13,7 @@ from pathlib import Path
 import minimalmodbus
 import vxi11
 
+from bench_events import publish_power
 from capture_backplane_startup import read_channel
 from capture_c10_ripple import check_errors, configure, save_record
 
@@ -43,6 +44,7 @@ def powered_readback(psu):
             time.sleep(0.2)
         regs = psu.read_registers(8, 11)
         voltage, current = regs[2] / 100, regs[3]
+        publish_power("rd6006", voltage, current / 1000)
         protection, mode, enabled = regs[8:11]
         reading = {"output_V": voltage, "output_mA": current,
                    "mode": "CC" if mode == 1 else "CV", "regulation_raw": mode}

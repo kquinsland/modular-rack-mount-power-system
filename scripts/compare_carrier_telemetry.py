@@ -18,6 +18,7 @@ from statistics import median
 import minimalmodbus
 import serial
 
+from bench_events import publish, publish_power
 from bw600_uart import BW600
 from capture_carrier_r32 import configure_supply
 from capture_rd6006_c10 import disable, terminate
@@ -35,14 +36,15 @@ def diag(interface, command):
     return json.loads(reply.stdout)
 
 
-def set_current(load, ma):
+def set_current(load, ma, *, cutoff_centivolts=300):
     # See BW600 Tuya data points in bw600_uart.py. Only write while load is off.
     load.switch(False)
     units = ma // 10
     command = bytes.fromhex("55 aa 00 06 00 08 6d 02 00 04") + units.to_bytes(4, "big")
     load.fields.pop(109, None)
     load.port.write(command + bytes([sum(command) & 255]))
-    load.wait_for({104: 0, 108: 0, 109: units, 112: 300})
+    load.wait_for({104: 0, 108: 0, 109: units, 112: cutoff_centivolts})
+    publish("bw600", "set_current", setpoint_A=units / 100)
 
 
 def sample(psu, load, meter, interface, target, source_v, *, dual_ina=False):
@@ -62,6 +64,7 @@ def sample(psu, load, meter, interface, target, source_v, *, dual_ina=False):
         regs = psu.read_registers(10, 9)
     except (minimalmodbus.NoResponseError, minimalmodbus.InvalidResponseError):
         regs = psu.read_registers(10, 9)
+    publish_power("rd6006", regs[0] / 100, regs[1] / 1000)
     if regs[6:9] != [0, 0, 1] or abs(regs[0] - source_v * 100) > 100:
         raise RuntimeError(f"RD6006 left constant-voltage mode: {regs}")
     aggregate = diag(interface, "backplane-ina-sample") if dual_ina else None
@@ -69,6 +72,7 @@ def sample(psu, load, meter, interface, target, source_v, *, dual_ina=False):
     module = diag(interface, "module-sample")
     km_v = int((meter/"in0_input").read_text())
     km_i = int((meter/"curr1_input").read_text())
+    publish_power("km003c", km_v / 1000, km_i / 1000)
     row = dict(sample_start_s=start, sample_end_s=time.monotonic(), target_mA=target,
                rd_mV=regs[0]*10, rd_mA=regs[1], km_mV=km_v, km_mA=km_i,
                bw_mV=load.fields[101]*10, bw_mA=load.fields[102], bw_mW=load.fields[103]*10,

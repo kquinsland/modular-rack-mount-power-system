@@ -87,6 +87,10 @@ def reading(packet, dc_mv=False):
 
 async def capture(args):
     from bleak import BleakClient, BleakScanner
+    if __package__:
+        from .bench_events import publish
+    else:
+        from bench_events import publish
 
     results = await BleakScanner.discover(timeout=6, return_adv=True)
     meters = [device for device, adv in results.values()
@@ -144,6 +148,12 @@ async def capture(args):
                                      status, value, packet.hex()))
                     stream.flush()
                     valid += status == "ok"
+                    if status == "ok":
+                        field = {"voltage_V": float(value) / 1000} if args.dc_mv else {"current_A": float(value)}
+                        publish("121gw", "sample", mode="DC mV" if args.dc_mv else "DC A",
+                                location=args.location, **field)
+                    elif last_status != status:
+                        publish("121gw", "meter_status", status=status)
                     if last_status != status:
                         print(f"121GW: {status} {value}", file=sys.stderr)
                         last_status = status
@@ -154,6 +164,7 @@ async def capture(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dc-mv", action="store_true", help="record DC millivolts instead of amperes")
+    parser.add_argument("--location", help="probe location to identify in the dashboard")
     parser.add_argument("--scan", action="store_true", help="list nearby advertising 121GW meters")
     parser.add_argument("--address", help="select a meter by its BLE address")
     parser.add_argument("--seconds", type=int, help="capture duration after subscription (default: until Ctrl-C)")
