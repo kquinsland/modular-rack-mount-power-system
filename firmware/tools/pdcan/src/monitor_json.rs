@@ -1,6 +1,6 @@
 //! Versioned, passive `SocketCAN` JSON Lines export.
 use crate::{CliError, CliResult};
-use pdcan_protocol::diag::{SETTINGS, USB_C_IGNORE_NO_LOAD, USB_C_PATH};
+use pdcan_protocol::diag::{FAN_POLICY, FAN_RELEASE, SETTINGS, USB_C_IGNORE_NO_LOAD, USB_C_PATH};
 use pdcan_protocol::diag_bus as bus;
 use pdcan_protocol::{
     self as protocol,
@@ -46,12 +46,13 @@ pub(crate) const DIAG_OPS: &[(&str, u8)] = &[
     ("ina-sample", INA_SAMPLE),
     ("backplane-ina-sample", INA_SAMPLE),
     ("fan-duty", FAN_DUTY),
+    ("fan-release", FAN_RELEASE),
     ("backplane-fan-tach", FAN_TACH_SAMPLE),
 ];
 
 pub(crate) fn short_response(name: &str, op: u8, bytes: &[u8; 16]) -> Value {
     let mut result = json!({"operation":name,"pd_enable":bytes[11]!=0});
-    if op == FAN_DUTY {
+    if matches!(op, FAN_DUTY | FAN_RELEASE) {
         return json!({"operation":name,"fan1_percent":bytes[12],"fan2_percent":bytes[13],
             "j9_percent":bytes[12],"j11_percent":bytes[13]});
     }
@@ -139,6 +140,25 @@ fn bus_fields(op: u8, data: &[u8], reply: bool) -> Value {
     value
 }
 
+fn policy_fields(data: &[u8], reply: bool) -> Value {
+    let mut decoded = json!({"operation":"fan-policy","node":2,"fan_id":data[11], "direction":if reply { "reply" } else { "request" }});
+    if reply {
+        decoded["result_code"] = data[10].into();
+        if let Ok(fields) = crate::fan_policy::response(data) {
+            decoded["fields"] = fields;
+        }
+    } else {
+        decoded["action"] = match data[10] {
+            0 => "show",
+            1 => "set",
+            2 => "clear",
+            _ => "unknown",
+        }
+        .into();
+    }
+    decoded
+}
+
 fn diagnostic(id: u32, data: &[u8], fd: bool) -> Option<Value> {
     let (backplane, reply) = match u16::try_from(id).ok()? {
         REQUEST_ID => (false, false),
@@ -154,6 +174,9 @@ fn diagnostic(id: u32, data: &[u8], fd: bool) -> Option<Value> {
     if fd && data.len() == 64 && (bus::PROBE..=bus::UPDATE).contains(&op) {
         return Some(bus_fields(op, data, reply));
     }
+    if fd && backplane && op == FAN_POLICY && data.len() == 24 {
+        return Some(policy_fields(data, reply));
+    }
     let telemetry = matches!(op, INA_SAMPLE | MODULE_SAMPLE | FAN_TACH_SAMPLE | SETTINGS);
     let expected_len = if fd && reply && telemetry {
         48
@@ -164,9 +187,13 @@ fn diagnostic(id: u32, data: &[u8], fd: bool) -> Option<Value> {
     };
     if data.len() != expected_len
         || (!fd && telemetry)
-        || (backplane && !matches!(op, INA_SAMPLE | FAN_TACH_SAMPLE | FAN_DUTY | SETTINGS))
-        || (!backplane && matches!(op, FAN_TACH_SAMPLE | FAN_DUTY))
-        || (!fd && op == FAN_DUTY)
+        || (backplane
+            && !matches!(
+                op,
+                INA_SAMPLE | FAN_TACH_SAMPLE | FAN_DUTY | FAN_RELEASE | SETTINGS
+            ))
+        || (!backplane && matches!(op, FAN_TACH_SAMPLE | FAN_DUTY | FAN_RELEASE))
+        || (!fd && matches!(op, FAN_DUTY | FAN_RELEASE))
     {
         return None;
     }

@@ -2858,3 +2858,4 @@ mod tests {
     }
 }
 pub mod diag_bus;
+pub mod fan_policy;

@@ -85,7 +85,9 @@ impl Bench<'_, '_> {
             if let Some(line) = (self.poll)(timeout)? {
                 match line.trim().to_ascii_lowercase().as_str() {
                     "help" => eprintln!("{}", super::HELP),
-                    "save" => eprintln!("{}", super::SAVE_MESSAGE),
+                    "save" => {
+                        eprintln!("Wait for a completed calibration, then use save at the prompt.");
+                    }
                     "abort" | "cancel" => return Err(Error::Cancel),
                     "q" | "quit" | "exit" => return Err(Error::Quit),
                     reply if Some(reply) == expected_reply => return Ok(true),
@@ -344,7 +346,7 @@ impl Bench<'_, '_> {
         } else {
             "observed"
         };
-        let result = json!({"full_speed_Hz":reference, "full_speed_range_Hz":baseline.range_hz,"coarse_unreliable_percent":low,
+        let result = json!({"full_speed_Hz":reference,"estimated_full_speed_RPM":reference*30.0,"assumed_pulses_per_rev":2, "full_speed_range_Hz":baseline.range_hz,"coarse_unreliable_percent":low,
           "running_floor_trials_percent":floors,"tach_running_floor_percent":floor,
           "start_duty_percent":high,"longest_time_to_stable_feedback_s":qualified,
           "spin_down_s":seconds,"spin_down_source":source,"repeat_auto_seconds":reusable,

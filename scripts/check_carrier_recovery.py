@@ -245,6 +245,28 @@ class Acceptance(Recorder):
                     uptime_delta_s=elapsed, trigger_monotonic_s=trigger,
                     samples=len(rows), tp20=vin, vbus=vbus)
 
+    def verify_first_bank_write(self):
+        # The BW600 is off. Reduce the advertised voltage mask and verify that
+        # only the extended alias changed, then restore the original mask.
+        before = [self.reg("read", reg)[0] for reg in (0x24, 0x124)]
+        require(before == [0, 8], "Unexpected bank witnesses before protected write")
+        try:
+            self.reg("write", 0x124, 1)
+            after = [self.reg("read", reg)[0] for reg in (0x24, 0x124)]
+            _, _, snapshot = self.exchange(131, 0, 48)
+            witnesses = list(struct.unpack_from("<HHH", snapshot, 39))
+            require(after == [0, 1] and witnesses == [0, 8, 0x124],
+                    f"Protected write verification failed: {after}, {witnesses}")
+        except Exception:
+            # A failed witness leaves the selected bank uncertain. Drop MOD1
+            # power before trying another register transaction.
+            self.call("diag", "off")
+            raise
+        self.reg("write", 0x124, 8)
+        restored = [self.reg("read", reg)[0] for reg in (0x24, 0x124)]
+        require(restored == before, "Extended voltage mask restoration failed")
+        return dict(after=after, witnesses=witnesses, restored=restored)
+
     def bank(self, scope, folder):
         signature = [self.reg("read", r)[0] for r in (0x24, 0x124)]
         require(
@@ -285,13 +307,19 @@ class Acceptance(Recorder):
         )
         low = min(float(r["protected_vbus_V"]) for r in rows)
         vin_min = min(float(r["tp20_V"]) for r in rows)
-        # A sampled dip is a separate service-continuity outcome.
+        first = None
+        if write == 65535 and [base, ext] == signature and current == signature:
+            first = self.verify_first_bank_write()
+        # Keep electrical continuity and bank-address correctness separately observable.
         return dict(
-            passed=vin_min >= 22 and [base, ext] == signature and current == signature,
+            passed=first is not None and vin_min >= 22,
+            bank_verified=first is not None,
+            vin_stayed_above_22V=vin_min >= 22,
+            protected_write=first,
             min_mod1_vin_V=vin_min,
             before=signature,
             before_first_protected_write=[base, ext],
-            first_write=None if write == 65535 else write,
+            first_write=first["witnesses"][2] if first else (None if write == 65535 else write),
             host_readback=current,
             min_vbus_V=low,
             vbus_stayed_above_19V=low >= 19,

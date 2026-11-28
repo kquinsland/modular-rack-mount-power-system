@@ -59,7 +59,7 @@ impl FirmwareTarget {
 
     const fn features(self) -> Option<&'static str> {
         match self {
-            Self::Backplane | Self::Carrier => Some("firmware-bin"),
+            Self::Backplane | Self::Carrier => Some("deploy"),
             Self::Bootloader => None,
         }
     }
@@ -272,9 +272,23 @@ fn build_firmware(target: FirmwareTarget, release: bool) -> Result<(), String> {
     if let Some(features) = target.features() {
         arguments.extend(["--features", features]);
     }
+    // Keep symbols and debug assertions for SWD builds. Both configurations
+    // need size optimization to fit the complete services in the ACTIVE slot.
     if release {
         arguments.push("--release");
     }
+    let profile = if release { "release" } else { "dev" };
+    let optimization = format!("profile.{profile}.opt-level=\"z\"");
+    let lto = format!("profile.{profile}.lto=true");
+    let units = format!("profile.{profile}.codegen-units=1");
+    arguments.extend([
+        "--config",
+        &optimization,
+        "--config",
+        &lto,
+        "--config",
+        &units,
+    ]);
     run_command("cargo", &arguments)?;
     if release {
         report_firmware_size(target)?;

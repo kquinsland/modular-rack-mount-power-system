@@ -1,6 +1,12 @@
 # Generation-2 Firmware, CAN Update, and Documentation Overhaul
 
-## Implementation status — 2026-09-10
+## Rev A implementation
+
+The normal application targets now run the Rev A services. The [workspace build
+instructions](README.md) and [hardware validation record](docs/pdcan/hardware-validation.md)
+describe the current binaries and the limits of physical qualification.
+
+## September 2026 baseline
 
 The architecture break and reusable foundations are implemented:
 

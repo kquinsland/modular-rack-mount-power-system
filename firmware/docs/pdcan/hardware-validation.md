@@ -1,11 +1,48 @@
 # Generation-2 Firmware Hardware Validation
 
-- Status: pending first-article firmware bring-up on the finalized boards
+- Hardware under test: one mated Rev A carrier and backplane
 - Scope: observations that compilation, unit tests, simulation, and fake flash
   cannot establish
 
 A checked item needs the board revision/serial, firmware commit, supply and
 load conditions, instrument setup, measured result, and pass/fail rationale.
+
+## Rev A release evidence
+
+The carrier with UID `520002000e50425551333020` and backplane with UID
+`510028000e50425551333020` completed CAN update, trial confirmation and
+discovery at 500 kbit/s arbitration and 2 Mbit/s data. With a 24 V input,
+carrier 0.1.23 and backplane 0.1.9 restored a saved 9 V policy and independent
+fan settings after cold boot. A loaded emergency disable dropped measured USB
+VBUS from 9.109 V to 0.006 V. The emergency latch survived removal of rack
+power; acknowledgement alone left the port off. The local capture is
+`final-smoke-20261128T162756Z-j8g9` (Beads `2q1`, `37o`, `e8g`).
+
+The retained-bank test used instrumented carrier 0.1.15. After an MCU-only
+reset with MOD1 still powered, the before-write witnesses at base 0x24 and
+extended 0x124 were 0 and 8. Writing 1 to 0x124 changed only the extended
+witness. Restoring 8 returned the pair to 0 and 8 (Beads `6tk`). This run
+measured register behavior. USB continuity requires its own waveform.
+
+The normal release targets were tested as carrier **0.1.27** and backplane
+**0.1.10** on the same rack. At 1 kHz, the KM003C recorded 10.695 V and
+10.735 V on two 40 ms disable/enable requests to carrier 0.1.25 under a saved
+9 V ceiling. No PD offer exceeded that ceiling. Carrier 0.1.27 holds MOD1 off
+for at least 350 ms before reasserting PB3. On three 40 ms requests the peaks
+were 9.127, 9.128 and 9.126 V with no missing meter samples. Both emergency
+and ordinary disable cancelled an early enable; replaying the original nonce
+left the port off. Both cold boots and all 40/150/350 ms restart checks
+negotiated 9 V. Loaded telemetry, sticky emergency and explicit recovery passed
+again with the BW600 set to 150 mA.
+
+On the same backplane, the fan console recorded FAN1 at 57.0 Hz at full duty,
+a 92% reliable running floor, and an 86% starting duty. Saving the 92–100%
+range without a boost survived cold boot. Separate checks on both fans
+rejected out-of-range requests and restored 95%/98% targets after manual
+release, lease expiry and cold boot. The CAN adapter remained connected during
+the host-silent checks. Two 1-Wire ROMs were exercised on a simulated bus.
+Evidence: local `deploy-smoke-20261128T170513Z-dMyU/summary.json`, Beads
+`rjp`, `afj`, `17z` and `0fv`.
 
 ## Common MCU, boot, and safe state
 

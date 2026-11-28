@@ -230,6 +230,81 @@ fn set_bit(rom: &mut [u8; 8], bit_number: u8, value: bool) {
 mod tests {
     use super::*;
 
+    /// Models the wired-AND search response, including devices dropping off
+    /// the search when the master selects the opposite direction.
+    struct Multidrop {
+        roms: [[u8; 8]; 2],
+        active: [bool; 2],
+        command_bits: u8,
+        bit: u8,
+        complement: bool,
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "in-memory 1-Wire fixture")]
+    impl OneWireBus for Multidrop {
+        type Error = core::convert::Infallible;
+
+        async fn reset(&mut self) -> Result<bool, Self::Error> {
+            self.active = [true; 2];
+            self.command_bits = 0;
+            self.bit = 1;
+            self.complement = false;
+            Ok(true)
+        }
+
+        async fn write_bit(&mut self, direction: bool) -> Result<(), Self::Error> {
+            if self.command_bits < 8 {
+                assert_eq!(
+                    direction,
+                    command::SEARCH_ROM & (1 << self.command_bits) != 0
+                );
+                self.command_bits += 1;
+            } else {
+                for (rom, active) in self.roms.iter().zip(&mut self.active) {
+                    *active &= get_bit(*rom, self.bit) == direction;
+                }
+                self.bit += 1;
+            }
+            Ok(())
+        }
+
+        async fn read_bit(&mut self) -> Result<bool, Self::Error> {
+            let bit = self
+                .roms
+                .iter()
+                .zip(self.active)
+                .all(|(rom, active)| !active || (get_bit(*rom, self.bit) ^ self.complement));
+            self.complement = !self.complement;
+            Ok(bit)
+        }
+    }
+
+    #[test]
+    fn a_sweep_visits_both_roms_and_can_restart_after_reattachment() {
+        let mut roms = [[0x28, 1, 2, 3, 4, 5, 6, 0], [0x28, 5, 2, 3, 4, 5, 6, 0]];
+        for rom in &mut roms {
+            rom[7] = crc8(&rom[..7]);
+        }
+        let mut bus = Multidrop {
+            roms,
+            active: [false; 2],
+            command_bits: 0,
+            bit: 0,
+            complement: false,
+        };
+        let mut search = SearchState::new();
+        futures_lite::future::block_on(async {
+            for _ in 0..2 {
+                let first = search.next(&mut bus).await.unwrap().unwrap();
+                let second = search.next(&mut bus).await.unwrap().unwrap();
+                assert_ne!(first, second);
+                assert!(roms.contains(first.as_bytes()) && roms.contains(second.as_bytes()));
+                assert_eq!(search.next(&mut bus).await, Ok(None));
+                search.restart();
+            }
+        });
+    }
+
     #[test]
     fn datasheet_rom_example_passes_crc_and_preserves_all_64_bits() {
         let bytes = [0x28, 0xFF, 0x15, 0x8A, 0x74, 0x16, 0x04, 0x72];

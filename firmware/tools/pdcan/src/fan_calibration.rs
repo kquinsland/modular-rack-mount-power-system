@@ -1,5 +1,6 @@
 //! Operator-observed calibration on a backplane running the bench diagnostic.
 mod automatic;
+mod save;
 use crate::error::{CliError, CliResult};
 use serde_json::{Value, json};
 use std::{
@@ -23,9 +24,9 @@ mark <observation> records what you see, e.g. 'mark first motion' or 'mark stall
 fan1 auto or fan2 auto resets that fan's result and runs four calibration phases.
 Optional: 'fan1 auto 12' supplies a measured full-speed coast time in seconds.
 result shows the selected fan's latest automatic result.
-read shows tach and backplane input current. quit restores both fans to 100%.
-help repeats these instructions. save is a placeholder for storing the fan curve on the backplane.";
-const SAVE_MESSAGE: &str = "Saving the fan curve to the backplane is not implemented yet.";
+save MIN MAX no-boost|boost|boost=SECONDS [PULSES_PER_REV] stores the selected fan's completed calibration.
+Boost permits a brief startup at its measured start duty, even above MAX. Default tach assumption is 2 pulses/rev.
+read shows tach and backplane input current. quit resumes saved settings on both fans. help repeats these instructions.";
 
 fn io_error(e: &io::Error) -> CliError {
     CliError::Artifact(e.to_string())
@@ -239,7 +240,6 @@ fn session(log: &mut File, exchange: &mut Exchange<'_>, stop: &AtomicBool) -> Cl
         match first {
             "quit" | "q" | "exit" => break,
             "help" => eprintln!("{HELP}"),
-            "save" => eprintln!("{SAVE_MESSAGE}"),
             "mark" if rest.is_empty() => eprintln!("Enter a blade observation after 'mark'."),
             "read" | "mark" => {
                 record_observation(log, exchange, selected, duty, changed, first, rest)?;
@@ -273,6 +273,8 @@ fn session(log: &mut File, exchange: &mut Exchange<'_>, stop: &AtomicBool) -> Cl
                         "Restored manual duty: FAN1 {}%, FAN2 {}%.",
                         duty[0], duty[1]
                     );
+                } else if cmd == Some("save") {
+                    save::console(selected, results[selected].as_ref(), words, exchange, log)?;
                 } else if setting == "result" {
                     if let Some(value) = &results[selected] {
                         eprintln!("{} {value}", FANS[selected].label);
@@ -339,14 +341,14 @@ pub fn run(
         json!({"event":"start","interface":interface,"node":2,"channels":FANS.each_ref().map(|f| f.connector),"fan_labels":FANS.each_ref().map(|f| f.label),"supply_pwm_Hz":50}),
     )?;
     let result = session(&mut log, &mut exchange, &stop);
-    match drive(&mut exchange, [100, 100]) {
-        Ok(()) => {
-            record(&mut log, json!({"event":"restore","duty":[100,100]}))?;
-            eprintln!("Both fans commanded to 100% and acknowledged.");
+    match exchange(&["fan-release".into()]) {
+        Ok(ack) => {
+            record(&mut log, json!({"event":"release","readback":ack}))?;
+            eprintln!("Resumed backplane fan policy. {ack}");
         }
         Err(err) => {
             eprintln!(
-                "Full-duty restore unconfirmed. Firmware expires the last override after 30 seconds."
+                "Fan override release unconfirmed. On older firmware or loss of CAN, the last manual override expires after 30 seconds."
             );
             result?;
             return Err(err);

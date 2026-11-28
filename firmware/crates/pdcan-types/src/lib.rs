@@ -396,6 +396,70 @@ impl FanConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidFanDuty(pub u8);
 
+/// Calibration for a fan driven by the Rev A 50 Hz supply PWM.
+/// The full-speed observation is tach frequency in tenths of a hertz.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FanCalibration {
+    pub min_percent: u8,
+    pub max_percent: u8,
+    pub running_floor_percent: u8,
+    pub start_percent: u8,
+    /// Zero disables startup boost. Otherwise use the qualified startup duty briefly.
+    pub boost_seconds: u8,
+    pub pulses_per_rev: u8,
+    pub full_speed_decihz: u16,
+}
+
+impl FanCalibration {
+    pub fn valid(self) -> bool {
+        (1..=100).contains(&self.running_floor_percent)
+            && (self.running_floor_percent..=100).contains(&self.min_percent)
+            && (self.min_percent..=100).contains(&self.max_percent)
+            && (1..=100).contains(&self.start_percent)
+            && self.boost_seconds <= 60
+            && (self.boost_seconds > 0 || self.min_percent >= self.start_percent)
+            && (1..=32).contains(&self.pulses_per_rev)
+            && self.full_speed_decihz != 0
+    }
+
+    pub const fn encode(self) -> [u8; 8] {
+        let [lo, hi] = self.full_speed_decihz.to_le_bytes();
+        [
+            self.min_percent,
+            self.max_percent,
+            self.running_floor_percent,
+            self.start_percent,
+            self.boost_seconds,
+            self.pulses_per_rev,
+            lo,
+            hi,
+        ]
+    }
+
+    pub fn decode(encoded: [u8; 8]) -> Option<Self> {
+        let [
+            min_percent,
+            max_percent,
+            running_floor_percent,
+            start_percent,
+            boost_seconds,
+            pulses_per_rev,
+            lo,
+            hi,
+        ] = encoded;
+        let policy = Self {
+            min_percent,
+            max_percent,
+            running_floor_percent,
+            start_percent,
+            boost_seconds,
+            pulses_per_rev,
+            full_speed_decihz: u16::from_le_bytes([lo, hi]),
+        };
+        policy.valid().then_some(policy)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PdLimits {
     pub max_voltage_mv: u32,
@@ -859,6 +923,31 @@ mod tests {
             fan_count: 0,
             external_temperature_capacity: 0,
         }
+    }
+
+    #[test]
+    fn fan_policy_requires_achievable_run_and_start_duties() {
+        let bytes = [85, 90, 84, 97, 12, 2, 0x56, 2];
+        assert_eq!(FanCalibration::decode(bytes).unwrap().encode(), bytes);
+        for (field, value) in [
+            (0, 83),
+            (1, 84),
+            (1, 101),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (4, 61),
+            (5, 0),
+            (5, 33),
+        ] {
+            let mut invalid = bytes;
+            invalid[field] = value;
+            assert!(FanCalibration::decode(invalid).is_none());
+        }
+        let mut no_boost = bytes;
+        no_boost[3] = 85;
+        no_boost[4] = 0;
+        assert!(FanCalibration::decode(no_boost).is_some());
     }
 
     #[test]

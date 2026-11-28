@@ -7,7 +7,7 @@ pub fn receiver<F: NorFlash>(flash: F, writable: bool) -> pdcan_update_receiver:
     pdcan_update_receiver::Receiver::new(
         flash,
         writable,
-        NodeId::new(1).unwrap(),
+        NodeId::new(crate::NODE).unwrap(),
         ImageTarget {
             role: board.role,
             carrier_profile: board.carrier_profile,
@@ -23,9 +23,9 @@ pub const VERSION: FirmwareVersion = FirmwareVersion {
     major: 0,
     minor: 1,
     patch: if cfg!(feature = "diag-startup-trace") {
-        24
+        28
     } else if cfg!(feature = "stable-bench") {
-        23
+        27
     } else if cfg!(feature = "persistent-settings") {
         17
     } else if cfg!(feature = "diag-watchdog-trial") {

@@ -44,7 +44,7 @@ pub async fn sample(j9: Input<'static>, j11: Input<'static>) {
                     elapsed_us: u32::try_from(elapsed).unwrap_or(u32::MAX),
                     edges,
                     max_gap_us: u32::try_from(gap).unwrap_or(u32::MAX),
-                }))
+                }));
             });
             start = now;
             edges = [0; 2];

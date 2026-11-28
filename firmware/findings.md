@@ -3,7 +3,12 @@
 Reviewed: 2026-09-15, against `main` at
 `fa8474864fc9dd40337e75d8c992920626ada340`.
 
-## Scope and implementation status
+The findings below describe the September baseline. The November Rev A
+applications now implement CAN service, watchdogs, verified persistent
+settings and bounded MOD1 startup. See the [hardware validation record](docs/pdcan/hardware-validation.md)
+for the scope of the release tests.
+
+## Scope at the time of review
 
 These findings cover the current independent backplane and carrier nodes.
 The [carrier application](carrier/src/main.rs) and

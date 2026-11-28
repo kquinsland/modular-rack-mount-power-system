@@ -1,11 +1,13 @@
 """Regression cases for evidence that determines whether the fixture can be packed."""
 
 from pathlib import Path
+import struct
 import sys
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_carrier_recovery import first_attach_offer
+from check_carrier_recovery import Acceptance, first_attach_offer
 from check_reva_bench import under_load
 
 
@@ -31,6 +33,17 @@ class CloseoutEvidence(unittest.TestCase):
             self.connect + "** DISCONNECT **\n" + self.five,
         ):
             self.assertEqual(first_attach_offer(trace), "missing")
+
+    def test_bank_witness_failure_stops_module_before_another_write(self):
+        probe = Mock()
+        probe.reg.side_effect = [[0], [8], [], [1], [8]]
+        snapshot = bytearray(48)
+        struct.pack_into("<HHH", snapshot, 39, 0, 8, 0x124)
+        probe.exchange.return_value = (0, 0, snapshot)
+        with self.assertRaisesRegex(RuntimeError, "Protected write verification failed"):
+            Acceptance.verify_first_bank_write(probe)
+        probe.call.assert_called_once_with("diag", "off")
+        self.assertEqual(probe.reg.call_count, 5)
 
     def test_load_needs_current_at_both_instruments(self):
         row = dict(bw_on=1, bw_mA=4940, km_V=19.9, km_A=4.98)

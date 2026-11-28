@@ -69,6 +69,10 @@ pub const USB_C_IGNORE_NO_LOAD: u8 = 25;
 
 /// Read-only persistent settings and emergency marker from either Rev A node.
 pub const SETTINGS: u8 = 32;
+/// Backplane per-channel persisted 50 Hz calibration. Both FD payloads are 24 bytes.
+pub const FAN_POLICY: u8 = 34;
+/// End the backplane's volatile calibration lease. Request and reply are 16 bytes.
+pub const FAN_RELEASE: u8 = 35;
 
 #[cfg(test)]
 mod tests {

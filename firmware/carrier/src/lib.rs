@@ -3,6 +3,9 @@
 use pdcan_drivers::ina237::{AdcRange, Config as Ina237Config};
 use pdcan_types::{CapabilityFlags, NodeDescriptor, PdLimits, UpdateImpact};
 
+/// Provisional Rev A carrier bus address until UID commissioning is enabled.
+pub const NODE: u8 = 1;
+
 pub const MCU: &str = "STM32C092GCU6";
 pub const CAN_NOMINAL_BITRATE: u32 = 500_000;
 pub const CAN_DATA_BITRATE: u32 = 2_000_000;
@@ -71,4 +74,5 @@ mod tests {
         assert_eq!(INA237_CONFIG.adc_range, AdcRange::Wide);
     }
 }
+pub mod restart;
 pub mod update;

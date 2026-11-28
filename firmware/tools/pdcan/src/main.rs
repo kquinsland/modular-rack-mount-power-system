@@ -3,6 +3,7 @@ mod cli;
 mod error;
 #[cfg(target_os = "linux")]
 mod fan_calibration;
+mod fan_policy;
 #[cfg(target_os = "linux")]
 mod monitor_json;
 
@@ -445,11 +446,21 @@ mod linux {
     fn diagnostic_request<'a>(
         options: &Options,
         arguments: &'a [String],
-    ) -> CliResult<(&'a str, [u8; 16], bool)> {
+    ) -> CliResult<(&'a str, Vec<u8>, bool)> {
         use pdcan_protocol::diag::{FAN_DUTY, VERSION};
         let Some((name, params)) = arguments.split_first() else {
             return Err("expected diagnostic operation".into());
         };
+        if matches!(
+            name.as_str(),
+            "fan-policy-show" | "fan-policy-clear" | "fan-policy-set"
+        ) {
+            return Ok((
+                name,
+                crate::fan_policy::request(name, params, options.request_id.0)?,
+                true,
+            ));
+        }
         let op = crate::monitor_json::DIAG_OPS
             .iter()
             .find(|(label, _)| *label == name)
@@ -475,15 +486,56 @@ mod linux {
         let backplane = op == FAN_DUTY
             || matches!(
                 name.as_str(),
-                "backplane-ina-sample" | "backplane-fan-tach" | "backplane-settings"
+                "backplane-ina-sample"
+                    | "backplane-fan-tach"
+                    | "backplane-settings"
+                    | "fan-release"
             );
-        Ok((name, data, backplane))
+        Ok((name, data.to_vec(), backplane))
+    }
+
+    fn short_diagnostic(
+        name: &str,
+        data: &[u8],
+        reply: &CanAnyFrame,
+        classic: bool,
+    ) -> Option<CliResult<serde_json::Value>> {
+        use pdcan_protocol::diag::{FAN_RELEASE, expand_classic_response};
+        let op = data[1];
+        let bytes: [u8; 16] = match reply {
+            CanAnyFrame::Normal(f) if classic => {
+                expand_classic_response(f.data(), data.try_into().ok()?)?
+            }
+            CanAnyFrame::Fd(f) if !classic => f.data().try_into().ok()?,
+            _ => return None,
+        };
+        if bytes[..10] != data[..10] {
+            return None;
+        }
+        if bytes[10] != 0 {
+            if op == FAN_RELEASE {
+                return Some(Err(CliError::NodeRejected(format!(
+                    "fan release rejected with code {}",
+                    bytes[10]
+                ))));
+            }
+            let reason = match bytes[10] {
+                1 => "module power disabled",
+                2 => "I2C access failed",
+                3 => "no voltage options saved",
+                4 => "voltage option readback mismatch",
+                _ => "unsupported operation",
+            };
+            return Some(Err(CliError::NodeRejected(format!("{name}: {reason}"))));
+        }
+        let result = crate::monitor_json::short_response(name, op, &bytes);
+        Some(Ok(result))
     }
 
     fn diag_exchange(options: &Options, arguments: &[String]) -> CliResult<serde_json::Value> {
         use pdcan_protocol::diag::{
-            BACKPLANE_REQUEST_ID, BACKPLANE_RESPONSE_ID, FAN_DUTY, FAN_TACH_SAMPLE, INA_SAMPLE,
-            MODULE_SAMPLE, REQUEST_ID, RESPONSE_ID, SETTINGS, expand_classic_response,
+            BACKPLANE_REQUEST_ID, BACKPLANE_RESPONSE_ID, FAN_DUTY, FAN_POLICY, FAN_RELEASE,
+            FAN_TACH_SAMPLE, INA_SAMPLE, MODULE_SAMPLE, REQUEST_ID, RESPONSE_ID, SETTINGS,
         };
         use socketcan::{CanDataFrame, StandardId};
         let (name, data, backplane) = diagnostic_request(options, arguments)?;
@@ -502,7 +554,7 @@ mod linux {
             .trim()
             == "16";
         let telemetry = matches!(op, INA_SAMPLE | MODULE_SAMPLE | FAN_TACH_SAMPLE | SETTINGS);
-        if classic && (telemetry || op == FAN_DUTY) {
+        if classic && (telemetry || matches!(op, FAN_DUTY | FAN_RELEASE | FAN_POLICY)) {
             return Err("this diagnostic operation requires CAN FD".into());
         }
         let compact = CanDataFrame::new(StandardId::new(REQUEST_ID).unwrap(), &data[..8]).unwrap();
@@ -525,6 +577,15 @@ mod linux {
                 if reply.id() != reply_id {
                     continue;
                 }
+                if op == FAN_POLICY {
+                    if let CanAnyFrame::Fd(frame) = reply {
+                        let bytes = frame.data();
+                        if bytes.len() == 24 && bytes[..10] == data[..10] && bytes[11] == data[11] {
+                            return crate::fan_policy::checked_response(bytes, &data);
+                        }
+                    }
+                    continue;
+                }
                 if telemetry {
                     let CanAnyFrame::Fd(frame) = reply else {
                         continue;
@@ -541,36 +602,9 @@ mod linux {
                     }
                     return Ok(telemetry_fields(name, op, bytes, backplane));
                 }
-                let bytes: [u8; 16] = match reply {
-                    CanAnyFrame::Normal(f) if classic => {
-                        let Some(data) = expand_classic_response(f.data(), &data) else {
-                            continue;
-                        };
-                        data
-                    }
-                    CanAnyFrame::Fd(f) if !classic => {
-                        let Ok(data) = f.data().try_into() else {
-                            continue;
-                        };
-                        data
-                    }
-                    _ => continue,
-                };
-                if bytes[..10] != data[..10] {
-                    continue;
+                if let Some(outcome) = short_diagnostic(name, &data, &reply, classic) {
+                    return outcome;
                 }
-                if bytes[10] != 0 {
-                    let reason = match bytes[10] {
-                        1 => "module power disabled",
-                        2 => "I2C access failed",
-                        3 => "no voltage options saved",
-                        4 => "voltage option readback mismatch",
-                        _ => "unsupported operation",
-                    };
-                    return Err(CliError::NodeRejected(format!("{name}: {reason}")));
-                }
-                let result = crate::monitor_json::short_response(name, op, &bytes);
-                return Ok(result);
             }
         }
         Err(CliError::Timeout(format!(
