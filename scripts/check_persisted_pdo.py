@@ -376,11 +376,11 @@ def run(mode, cycles):
             "Expected healthy disabled carrier",
         )
         traced = mode == "trace" or (
-            mode == "compare" and any(v in firmware.split() for v in ("running=0.1.20", "running=0.1.22", "running=0.1.24"))
+            mode == "compare" and any(v in firmware.split() for v in ("running=0.1.20", "running=0.1.22", "running=0.1.24", "running=0.1.26"))
         )
         if traced:
             # Verify the read-only opcode before changing flash settings.
-            if any(v in firmware.split() for v in ("running=0.1.19", "running=0.1.21", "running=0.1.23")):
+            if any(v in firmware.split() for v in ("running=0.1.19", "running=0.1.21", "running=0.1.23", "running=0.1.25")):
                 reason = (
                     "This stable build has no startup trace. Run 'compare' on this image, "
                     "then install the matching startup-trace image before running 'trace'."

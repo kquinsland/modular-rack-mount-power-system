@@ -84,13 +84,11 @@ The carrier uses fixed node 1 and the backplane uses fixed node 2. Use one
 of each on this bus. The bootloader version field is zero because these boards
 cannot read the installed bootloader version through an application interface.
 Both builds use the CONFIG flash partition.
-To reproduce the bench applications, run this from `firmware/`.
+Build the normal applications from `firmware/`.
 
 ```sh
-CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
-  mise exec -- cargo build --locked --release --target thumbv6m-none-eabi \
-  -p carrier-firmware -p backplane-firmware --features firmware-bin,embedded-can,stable-bench \
-  --bin carrier-diag --bin backplane-diag
+cargo xtask firmware build carrier --release
+cargo xtask firmware build backplane --release
 ```
 
 On a blank carrier, MOD1 starts off. On a blank backplane, both fans start at
@@ -145,18 +143,56 @@ completed one-second window. The sequence identifies repeated reads of one
 window. `max_gap_us` reports the longest interval between GPIO samples.
 The first window is available about a second after application startup.
 
-Diagnostic firmware 0.1.6 supports `pdcan diag fan-duty 85 100` to command
-85% supply duty on J9 and 100% on J11. Values range from 0 to 100. TIM2
-drives the two switched supplies at 50 Hz. Boot and expiry of the 30-second
-override return both headers to continuous 12 V. Use the measured tach
-frequency directly while characterizing a fan. Switching the fan supply
-can create extra tach edges, and conversion to RPM needs the fan's
-pulses-per-revolution value.
+`pdcan diag fan-duty 85 100` temporarily commands 85% supply duty on FAN1
+(J9) and 100% on FAN2 (J11). TIM2 switches the fan supplies at 50 Hz.
+These manual duties span 0–100% to allow calibration. `pdcan diag fan-release`
+resumes autonomous control immediately. A lost host lets the override expire
+after 30 seconds. In ordinary operation the backplane uses its saved settings
+continuously, including across cold boots and loss of CAN. Factory defaults
+run both fans at full duty. During reset and early boot, both headers can be at
+full duty until the application loads CONFIG. The calibrated limits and the
+optional startup boost apply after that point.
+
+### Persistent fan calibration
+
+On a backplane supporting fan policies, inspect, save, or clear a single
+channel from the shell. Supply the measured values for the fan fitted to that
+header. This example assumes two tach pulses per revolution.
+
+```sh
+pdcan diag fan-policy show FAN1
+pdcan diag fan-policy set FAN1 --min 89 --max 98 --running-floor 89 \
+  --start 87 --full-speed-hz 61.0 --pulses-per-rev 2
+pdcan set-fan 2 FAN1 --duty 95
+pdcan diag fan-policy clear FAN1
+```
+
+Saving a policy brings the previous target inside the new range. Subsequent
+`set-fan` commands outside the range return an error. Clearing a profile
+keeps the current saved target. Readback shows the target, the currently
+applied duty, the tach feedback fault, and the saved profile. The RPM estimate
+is full-speed tach frequency × 60 / pulses per revolution. It assumes two
+pulses per revolution unless you supply the fan's value. Supply switching can
+introduce extra edges.
+
+The minimum must be at least the measured running floor. By default it must
+also cover the measured start duty. To allow gentler running after a harder
+start, opt in with `--boost-seconds 1..60`. This authorizes the measured
+start duty for that interval, including a start duty above the normal maximum.
+A missing or unusable tach signal after the startup grace period puts that
+channel at its configured maximum. The backplane holds this recovery duty
+until an explicit set or resume. The startup grace is the greater of 15 seconds
+and boost duration plus three seconds. Three healthy tach windows clear the
+fault indication. An emergency, watchdog reset or invalid settings storage
+selects full duty regardless of the configured ceiling.
+
+When rolling back, earlier duty-only firmware can read the saved duties.
+Writing settings with that older firmware discards the calibrated profiles.
+The JSONL session log retains the measurements needed to recreate them.
 
 ### Interactive fan calibration
 
-Power the backplane and run `pdcan diag fan-calibrate` with diagnostic firmware
-0.1.6. The session starts both headers at 100%. Type a fan label and an
+Power the backplane and run `pdcan diag fan-calibrate` with fan-policy capable firmware. The session starts both headers at 100%. Type a fan label and an
 absolute percentage (for example `fan1 0`), then `+`, `-`, or a signed step
 such as `+5`. Each command changes only the selected header. Wait for the
 rotor to come to rest before looking for its start threshold. Once it is
@@ -170,15 +206,22 @@ on demand. Allow two seconds after a change for a complete tach window at
 the new duty. Allow longer for spin-up or coast-down.
 
 Type `help` to repeat the startup help, including during an automatic run.
-`save` currently prints a placeholder message for backplane persistence.
-The session log is written automatically.
+After an automatic run, `FAN1 save 89 98 no-boost` saves that fan's measured
+starting duty, reliable tach floor and full-speed frequency along with the
+chosen bounds. `boost` uses the measured slowest time to stable feedback,
+rounded up to seconds. `boost=5` explicitly allows five seconds. An optional
+final argument supplies pulses per revolution, for example
+`FAN1 save 89 98 no-boost 4`. The console prints the firmware readback and
+records it in the session log.
 
 The tool renews the 30-second override while waiting for input. `quit`,
-end-of-input and Ctrl-C request full duty on both channels. Loss of the host
-allows the firmware override to expire. The log path is printed at startup;
+end-of-input and Ctrl-C release both overrides immediately. Loss of the host
+allows the firmware override to expire. Older diagnostic images do not support
+the release command. An unconfirmed release leaves the last manual command
+to expire after its 30-second lease. The log path is printed at startup;
 `--log PATH` selects a new file, and the default directory comes from
 `BENCH_CAPTURE_DIR` or the current directory. Calibration observations do
-not change persistent limits.
+not change persistent limits until you issue `save`.
 
 ### Automatic fan calibration
 
@@ -214,7 +257,7 @@ result includes the observation period needed to establish stable feedback.
 
 `abort` returns to the prior manual duties. Normal completion also restores
 those duties. `result` displays the selected header's latest successful
-result, and `quit` retains the session's normal full-speed exit behavior.
+result, and `quit` releases the override on both channels.
 The timestamped JSONL log retains raw samples, duty changes, phase transitions,
 errors, and results. The routine does not persist or enable a startup boost.
 

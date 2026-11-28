@@ -6,6 +6,7 @@ rust-version.workspace = true
 build = "build.rs"
 
 [features]
+deploy = ["firmware-bin", "embedded-can", "stable-bench"]
 diag-startup-trace = ["stable-bench"]
 stable-bench = ["persistent-settings"]
 persistent-settings = ["diag-policy-recovery", "dep:embassy-embedded-hal"]
@@ -58,7 +59,7 @@ pdcan-types.workspace = true
 [[bin]]
 name = "carrier"
 path = "src/main.rs"
-required-features = ["firmware-bin"]
+required-features = ["deploy"]
 test = false
 bench = false
 

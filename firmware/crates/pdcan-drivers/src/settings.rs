@@ -3,7 +3,9 @@
 use crate::config_record::{self as codec, Payload, RECORD_BYTES, Record, RecordKind};
 use embedded_storage::nor_flash::NorFlash;
 use pdcan_protocol::{CommandResult as Error, ControlCommand, ControlRequest};
-use pdcan_types::{CarrierPolicy, PdLimits};
+use pdcan_types::{CarrierPolicy, FanCalibration, FanId, FaultFlags, PdLimits};
+
+mod calibration;
 
 /// Signals sampled when an addressed status request arrives.
 #[derive(Clone, Copy)]
@@ -92,7 +94,13 @@ impl Settings {
     }
 }
 
-pub struct Store<F> {
+/// Carrier and legacy duty-only CONFIG store.
+pub type Store<F> = ConfigStore<F, false>;
+/// Backplane CONFIG store with a per-channel calibration extension.
+pub type FanStore<F> = ConfigStore<F, true>;
+
+pub struct ConfigStore<F, const CALIBRATED: bool> {
+    calibrations: [Option<FanCalibration>; 2],
     flash: F,
     current: Settings,
     slot: Option<(u32, u32)>,
@@ -100,10 +108,11 @@ pub struct Store<F> {
     healthy: bool,
 }
 
-impl<F: NorFlash> Store<F> {
+impl<F: NorFlash, const CALIBRATED: bool> ConfigStore<F, CALIBRATED> {
     pub fn open(flash: F, defaults: Settings) -> Self {
         let mut s = Self {
             flash,
+            calibrations: [None; 2],
             current: defaults,
             slot: None,
             latched: true,
@@ -144,6 +153,9 @@ impl<F: NorFlash> Store<F> {
                 self.slot = Some((address, record.generation));
             }
         }
+        if CALIBRATED && let Some((address, generation)) = self.slot {
+            self.calibrations = calibration::load(&mut self.flash, address, generation)?;
+        }
         let mut marker = [0; WORD];
         self.flash
             .read(LATCH, &mut marker)
@@ -173,8 +185,20 @@ impl<F: NorFlash> Store<F> {
         sequence: &mut u16,
         live: LiveStatus,
     ) -> Option<[pdcan_protocol::WireFrame; 3]> {
+        self.status_with_faults(req, info, sequence, live, FaultFlags::NONE)
+    }
+
+    /// Include faults sampled by this board's running services in the same snapshot.
+    pub fn status_with_faults(
+        &self,
+        req: ControlRequest,
+        info: pdcan_protocol::NodeInfo,
+        sequence: &mut u16,
+        live: LiveStatus,
+        extra: FaultFlags,
+    ) -> Option<[pdcan_protocol::WireFrame; 3]> {
         use pdcan_protocol::{NodeState, encode_node_info, encode_node_state};
-        use pdcan_types::{FaultFlags, ServiceState};
+        use pdcan_types::ServiceState;
 
         if req.node != info.node || req.command != ControlCommand::RequestStatus {
             return None;
@@ -208,8 +232,12 @@ impl<F: NorFlash> Store<F> {
         let state = NodeState {
             node: info.node,
             sequence: *sequence,
-            service,
-            faults,
+            service: if extra == FaultFlags::NONE {
+                service
+            } else {
+                ServiceState::Faulted
+            },
+            faults: faults.union(extra),
             uptime_seconds: live.uptime_seconds,
             output_enabled: live.output_enabled,
             power_good: live.power_good,
@@ -253,7 +281,15 @@ impl<F: NorFlash> Store<F> {
         if !self.healthy {
             return Err(Error::Storage);
         }
-        if self.current == next {
+        self.save_with_calibrations(next, self.calibrations)
+    }
+
+    fn save_with_calibrations(
+        &mut self,
+        next: Settings,
+        calibrations: [Option<FanCalibration>; 2],
+    ) -> Result<(), Error> {
+        if self.current == next && (!CALIBRATED || self.calibrations == calibrations) {
             return Ok(());
         }
         let (address, generation) = self
@@ -266,6 +302,9 @@ impl<F: NorFlash> Store<F> {
         self.flash
             .erase(address, address + PAGE)
             .map_err(|_| Error::Storage)?;
+        if CALIBRATED && calibrations != [None; 2] {
+            calibration::write(&mut self.flash, address, generation, calibrations)?;
+        }
         self.flash
             .write(address, &bytes[..end])
             .map_err(|_| Error::Storage)?;
@@ -283,6 +322,9 @@ impl<F: NorFlash> Store<F> {
             return Err(Error::VerifyFailed);
         }
         self.current = next;
+        if CALIBRATED {
+            self.calibrations = calibrations;
+        }
         self.slot = Some((address, generation));
         self.healthy = true;
         Ok(())
@@ -372,11 +414,49 @@ impl<F: NorFlash> Store<F> {
                     return Err(Error::EmergencyLatched);
                 }
                 config.validate().map_err(|_| Error::InvalidArgument)?;
-                fans[usize::from(fan.get())] = config.duty_percent;
+                if CALIBRATED
+                    && let Some(profile) = self.calibrations[fan.index()]
+                    && !(profile.min_percent..=profile.max_percent).contains(&config.duty_percent)
+                {
+                    return Err(Error::InvalidArgument);
+                }
+                fans[fan.index()] = config.duty_percent;
                 self.save(Settings::Fans(fans))
             }
             _ => Err(Error::Unsupported),
         }
+    }
+}
+
+impl<F: NorFlash> FanStore<F> {
+    pub fn calibration(&self, fan: FanId) -> Option<FanCalibration> {
+        self.calibrations[fan.index()]
+    }
+
+    pub fn set_calibration(
+        &mut self,
+        fan: FanId,
+        calibration: Option<FanCalibration>,
+    ) -> Result<(), Error> {
+        if !self.healthy {
+            return Err(Error::Storage);
+        }
+        if self.latched {
+            return Err(Error::EmergencyLatched);
+        }
+        let Settings::Fans(mut duties) = self.current else {
+            return Err(Error::Unsupported);
+        };
+        if let Some(profile) = calibration {
+            if !profile.valid() {
+                return Err(Error::InvalidArgument);
+            }
+            duties[fan.index()] =
+                duties[fan.index()].clamp(profile.min_percent, profile.max_percent);
+        }
+        let mut profiles = self.calibrations;
+        profiles[fan.index()] = calibration;
+        self.save_with_calibrations(Settings::Fans(duties), profiles)
     }
 }
 
@@ -647,6 +727,52 @@ mod tests {
     }
 
     #[test]
+    fn backplane_status_merges_live_fan_and_housekeeping_faults() {
+        use pdcan_types::{NodeRole, RequestId, RequesterId, ServiceState};
+
+        let store = FanStore::open(Flash::default(), Settings::FANS);
+        let info = status_info(2, NodeRole::Backplane);
+        let req = ControlRequest {
+            node: 2,
+            requester: RequesterId::PDCAN_DEFAULT,
+            request_id: RequestId(14),
+            command: ControlCommand::RequestStatus,
+        };
+        for (power_good, extra, service, faults) in [
+            (
+                true,
+                FaultFlags::FAN_STALLED,
+                ServiceState::Faulted,
+                FaultFlags::FAN_STALLED,
+            ),
+            (
+                false,
+                FaultFlags::FAN_STALLED,
+                ServiceState::Faulted,
+                FaultFlags::FAN_STALLED.union(FaultFlags::HOUSEKEEPING_POWER_BAD),
+            ),
+            (
+                true,
+                FaultFlags::NONE,
+                ServiceState::Enabled,
+                FaultFlags::NONE,
+            ),
+        ] {
+            let live = LiveStatus {
+                uptime_seconds: 6,
+                output_enabled: false,
+                power_good,
+                restore_pending: false,
+            };
+            let [_, frame, _] = store
+                .status_with_faults(req, info, &mut 0, live, extra)
+                .unwrap();
+            let state = pdcan_protocol::decode_node_state(frame.id(), frame.payload()).unwrap();
+            assert_eq!((state.service, state.faults), (service, faults));
+        }
+    }
+
+    #[test]
     fn carrier_status_distinguishes_restoring_and_failed_enable_from_powered() {
         use pdcan_types::{FaultFlags, NodeRole, ServiceState};
         let mut store = Store::open(Flash::default(), Settings::CARRIER);
@@ -725,6 +851,139 @@ mod tests {
         );
     }
 
+    fn profile() -> FanCalibration {
+        FanCalibration {
+            min_percent: 70,
+            max_percent: 90,
+            running_floor_percent: 65,
+            start_percent: 80,
+            boost_seconds: 5,
+            pulses_per_rev: 2,
+            full_speed_decihz: 590,
+        }
+    }
+
+    #[test]
+    fn calibration_migrates_legacy_duties_and_enforces_independent_bounds() {
+        let first = FanId::new(0).unwrap();
+        let second = FanId::new(1).unwrap();
+        let mut old = Store::open(Flash::default(), Settings::FANS);
+        old.command(fan(0, 55)).unwrap();
+        let mut store = FanStore::open(old.flash, Settings::FANS);
+        assert_eq!(store.calibration(first), None);
+        store.set_calibration(first, Some(profile())).unwrap();
+        let second_profile = FanCalibration {
+            max_percent: 84,
+            ..profile()
+        };
+        store.set_calibration(second, Some(second_profile)).unwrap();
+        assert_eq!(store.settings(), Settings::Fans([70, 84]));
+        let mut store = FanStore::open(store.flash, Settings::FANS);
+        assert_eq!(store.calibration(first), Some(profile()));
+        assert_eq!(store.calibration(second), Some(second_profile));
+        let writes = store.flash.mutations;
+        store.set_calibration(second, Some(second_profile)).unwrap();
+        assert_eq!(store.command(fan(1, 85)), Err(Error::InvalidArgument));
+        assert_eq!(store.command(fan(0, 69)), Err(Error::InvalidArgument));
+        assert_eq!(store.flash.mutations, writes);
+        store.command(fan(0, 90)).unwrap();
+        store.command(fan(1, 70)).unwrap();
+
+        // A rollback reads exactly the v1 duties, including the original SETTINGS
+        // reply layout. A write by old firmware intentionally replaces the extension.
+        let mut old = Store::open(store.flash.clone(), Settings::FANS);
+        assert_eq!(old.settings(), Settings::Fans([90, 70]));
+        let mut request = [0; 16];
+        request[..2].copy_from_slice(&[
+            pdcan_protocol::diag::VERSION,
+            pdcan_protocol::diag::SETTINGS,
+        ]);
+        assert_eq!(old.readback(&request), store.readback(&request));
+        old.command(fan(0, 60)).unwrap();
+        let migrated = FanStore::open(old.flash, Settings::FANS);
+        assert_eq!(migrated.calibration(first), None);
+        assert_eq!(migrated.settings(), Settings::Fans([60, 70]));
+
+        store.set_calibration(first, None).unwrap();
+        store.command(fan(0, 35)).unwrap();
+        let mut store = FanStore::open(store.flash, Settings::FANS);
+        assert_eq!(store.calibration(first), None);
+        assert_eq!(store.calibration(second), Some(second_profile));
+        assert_eq!(store.settings(), Settings::Fans([35, 70]));
+        store.set_calibration(second, None).unwrap();
+        assert_eq!(store.settings(), Settings::Fans([35, 70]));
+    }
+
+    #[test]
+    fn emergency_full_duty_survives_reset_without_erasing_profiles() {
+        let first = FanId::new(0).unwrap();
+        let mut store = FanStore::open(Flash::default(), Settings::FANS);
+        store.set_calibration(first, Some(profile())).unwrap();
+        store.command(ControlCommand::EmergencyDisable).unwrap();
+        let mut store = FanStore::open(store.flash, Settings::FANS);
+        assert!(store.inhibited());
+        assert_eq!(
+            store.set_calibration(first, None),
+            Err(Error::EmergencyLatched)
+        );
+        store.command(ControlCommand::AcknowledgeEmergency).unwrap();
+        let mut store = FanStore::open(store.flash, Settings::FANS);
+        assert!(!store.inhibited());
+        assert_eq!(store.settings(), Settings::FANS);
+        assert_eq!(store.calibration(first), Some(profile()));
+        store.command(fan(1, 60)).unwrap();
+        assert_eq!(store.settings(), Settings::Fans([100, 60]));
+        store.command(fan(0, 72)).unwrap();
+        assert_eq!(store.settings(), Settings::Fans([72, 60]));
+    }
+
+    #[test]
+    fn interrupted_profile_replacement_recovers_matching_duties_and_calibration() {
+        let first = FanId::new(0).unwrap();
+        let mut baseline = FanStore::open(Flash::default(), Settings::FANS);
+        baseline.set_calibration(first, Some(profile())).unwrap();
+        let new_profile = FanCalibration {
+            max_percent: 85,
+            ..profile()
+        };
+        let mut updated = FanStore::open(baseline.flash.clone(), Settings::FANS);
+        updated.set_calibration(first, Some(new_profile)).unwrap();
+        for cut in baseline.flash.mutations..=updated.flash.mutations {
+            let mut flash = baseline.flash.clone();
+            flash.fail_at = Some(cut);
+            let mut store = FanStore::open(flash, Settings::FANS);
+            let saved = store.set_calibration(first, Some(new_profile)).is_ok();
+            assert_eq!(saved, cut == updated.flash.mutations);
+            let reboot = FanStore::open(store.flash, Settings::FANS);
+            assert!(reboot.healthy());
+            let expected = if saved { new_profile } else { profile() };
+            assert_eq!(reboot.calibration(first), Some(expected));
+            assert_eq!(
+                reboot.settings(),
+                Settings::Fans([expected.max_percent, 100])
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_active_calibration_and_invalid_new_limits_are_rejected() {
+        let first = FanId::new(0).unwrap();
+        let mut store = FanStore::open(Flash::default(), Settings::FANS);
+        let invalid = FanCalibration {
+            min_percent: 101,
+            ..profile()
+        };
+        assert_eq!(
+            store.set_calibration(first, Some(invalid)),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(store.flash.mutations, 0);
+        store.set_calibration(first, Some(profile())).unwrap();
+        store.flash.bytes[RECORD_BYTES + 20] ^= 1;
+        let mut reboot = FanStore::open(store.flash, Settings::FANS);
+        assert!(reboot.inhibited());
+        assert_eq!(reboot.set_calibration(first, None), Err(Error::Storage));
+    }
     #[test]
     fn independent_duties_survive_reboot_and_retries_do_not_wear_flash() {
         let mut s = Store::open(Flash::default(), Settings::FANS);

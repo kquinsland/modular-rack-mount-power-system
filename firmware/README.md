@@ -39,6 +39,16 @@ cargo run --package pdcan -- schema --full
 cargo run --package pdcan-sim -- --help
 ```
 
+The normal `carrier` and `backplane` binaries run the Rev A CAN services.
+The build task selects the `deploy` feature and size-optimizes the release against
+the existing 100 KiB growth budget. Both report their factory UID and live
+status, store settings, and accept application updates over CAN. The carrier
+retains the bounded MOD1 startup and policy verification. The backplane owns
+fan control, tach, and 1-Wire sampling. LED1 remains undriven on Rev A.
+Use a separately selected `*-diag` build for raw register access or fault
+injection. The normal images use fixed CAN addresses 1 (carrier) and 2
+(backplane), so only one board of each role can share a bus with these images.
+
 Build an unsigned application bundle after converting the linked application to
 the raw ACTIVE-partition image expected by Embassy Boot:
 

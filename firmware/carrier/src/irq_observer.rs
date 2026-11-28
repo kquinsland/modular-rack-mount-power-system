@@ -99,7 +99,7 @@ pub fn snapshot(request: &[u8]) -> Option<[u8; 48]> {
         let h = history.borrow();
         out[16..20].copy_from_slice(&h.total.to_le_bytes());
         out[20..28].copy_from_slice(&Instant::now().as_micros().to_le_bytes());
-        if seq < h.total && h.total - seq <= DEPTH as u32 {
+        if seq < h.total && h.total - seq <= u32::try_from(DEPTH).unwrap() {
             let sample = h.samples[seq as usize % DEPTH];
             out[28] = 1;
             out[29] = u8::from(sample.high);
@@ -111,7 +111,9 @@ pub fn snapshot(request: &[u8]) -> Option<[u8; 48]> {
     });
     #[cfg(feature = "diag-recovery-test")]
     for (dst, value) in out[39..45]
-        .chunks_exact_mut(2)
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
         .zip(pdcan_drivers::sw3538::recovery_observer::snapshot())
     {
         dst.copy_from_slice(&value.to_le_bytes());

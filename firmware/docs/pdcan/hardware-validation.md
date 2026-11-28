@@ -1,11 +1,28 @@
 # Generation-2 Firmware Hardware Validation
 
-- Status: pending first-article firmware bring-up on the finalized boards
+- Hardware under test: one mated Rev A carrier and backplane
 - Scope: observations that compilation, unit tests, simulation, and fake flash
   cannot establish
 
 A checked item needs the board revision/serial, firmware commit, supply and
 load conditions, instrument setup, measured result, and pass/fail rationale.
+
+## Rev A release evidence
+
+The carrier with UID `520002000e50425551333020` and backplane with UID
+`510028000e50425551333020` completed CAN update, trial confirmation and
+discovery at 500 kbit/s arbitration and 2 Mbit/s data. With a 24 V input,
+carrier 0.1.23 and backplane 0.1.9 restored a saved 9 V policy and independent
+fan settings after cold boot. A loaded emergency disable dropped measured USB
+VBUS from 9.109 V to 0.006 V. The emergency latch survived removal of rack
+power; acknowledgement alone left the port off. The local capture is
+`final-smoke-20261128T162756Z-j8g9` (Beads `2q1`, `37o`, `e8g`).
+
+The retained-bank test used instrumented carrier 0.1.15. After an MCU-only
+reset with MOD1 still powered, the before-write witnesses at base 0x24 and
+extended 0x124 were 0 and 8. Writing 1 to 0x124 changed only the extended
+witness. Restoring 8 returned the pair to 0 and 8 (Beads `6tk`). This run
+measured register behavior. USB continuity requires its own waveform.
 
 ## Common MCU, boot, and safe state
 

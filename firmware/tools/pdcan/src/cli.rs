@@ -68,7 +68,7 @@ impl NetworkArgs {
         }
     }
 
-    fn execute(&self, mut arguments: Vec<String>) -> CliResult<()> {
+    pub(super) fn execute(&self, mut arguments: Vec<String>) -> CliResult<()> {
         self.append_to(&mut arguments);
         run_network(&arguments)
     }
@@ -409,7 +409,7 @@ pub struct SetFanArgs {
     duty: u8,
 }
 
-fn parse_fan(text: &str) -> Result<u8, String> {
+pub(super) fn parse_fan(text: &str) -> Result<u8, String> {
     let fans = &pdcan_types::hardware::backplane_rev_a::FANS;
     if let Some(index) = fans
         .iter()
@@ -764,8 +764,25 @@ enum DiagSubcommand {
     Bus(crate::bus_cli::BusCommands),
     /// Set FAN1 and FAN2 supply duty for 30 seconds on the diagnostic backplane.
     FanDuty(FanDutyArgs),
+    /// Inspect, save or clear a calibrated fan operating policy on the backplane.
+    FanPolicy(crate::fan_policy::FanPolicyArgs),
+    /// End the volatile duty override and resume the saved settings immediately.
+    FanRelease(FanReleaseArgs),
     /// Interactively step either fan and log blade observations, tach, and input current.
     FanCalibrate(FanCalibrateArgs),
+}
+
+#[derive(Debug, Args)]
+struct FanReleaseArgs {}
+#[schema_handler(run)]
+impl FanReleaseArgs {
+    #[expect(
+        clippy::unused_self,
+        reason = "clap-schema requires an instance command handler"
+    )]
+    fn run(self, network: &NetworkArgs) -> CliResult<()> {
+        network.execute(vec!["diag".into(), "fan-release".into()])
+    }
 }
 
 #[derive(Debug, Args)]
@@ -814,6 +831,8 @@ impl DiagArgs {
             return match bus {
                 DiagSubcommand::Bus(bus) => bus.run(network),
                 DiagSubcommand::FanDuty(args) => args.run(network),
+                DiagSubcommand::FanRelease(args) => args.run(network),
+                DiagSubcommand::FanPolicy(args) => args.run(network),
                 DiagSubcommand::FanCalibrate(args) => args.run(network),
             };
         }

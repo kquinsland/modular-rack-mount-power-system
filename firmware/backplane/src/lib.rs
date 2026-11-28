@@ -1,7 +1,12 @@
 #![no_std]
 
+pub mod fan_control;
+
 use pdcan_drivers::ina237::{AdcRange, Config as Ina237Config};
 use pdcan_types::{CapabilityFlags, NodeDescriptor, UpdateImpact};
+
+/// Provisional Rev A backplane bus address until UID commissioning is enabled.
+pub const NODE: u8 = 2;
 
 pub const MCU: &str = "STM32C092GCU6";
 pub const CAN_NOMINAL_BITRATE: u32 = 500_000;
