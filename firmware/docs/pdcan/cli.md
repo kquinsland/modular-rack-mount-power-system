@@ -102,6 +102,12 @@ pdcan set-fan 2 FAN1 --duty 95
 pdcan diag backplane-settings
 ```
 
+On carrier 0.1.27, a request to re-enable soon after ordinary disable waits
+for MOD1 to discharge. The firmware enforces at least 350 ms with PD_ENABLE
+low, then applies and verifies the requested policy. The request stays in RAM
+during the wait. A superseding disable or emergency cancels it; repeating the
+cancelled request ID returns its earlier rejection.
+
 The readbacks report the saved settings, generation, and emergency state.
 Use the KM003C to check what MOD1 actually advertises. On cold power-up, the
 carrier checks board health before applying its saved enable and limits.

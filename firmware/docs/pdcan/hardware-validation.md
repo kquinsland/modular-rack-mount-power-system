@@ -24,6 +24,26 @@ extended 0x124 were 0 and 8. Writing 1 to 0x124 changed only the extended
 witness. Restoring 8 returned the pair to 0 and 8 (Beads `6tk`). This run
 measured register behavior. USB continuity requires its own waveform.
 
+The normal release targets were tested as carrier **0.1.27** and backplane
+**0.1.10** on the same rack. At 1 kHz, the KM003C recorded 10.695 V and
+10.735 V on two 40 ms disable/enable requests to carrier 0.1.25 under a saved
+9 V ceiling. No PD offer exceeded that ceiling. Carrier 0.1.27 holds MOD1 off
+for at least 350 ms before reasserting PB3. On three 40 ms requests the peaks
+were 9.127, 9.128 and 9.126 V with no missing meter samples. Both emergency
+and ordinary disable cancelled an early enable; replaying the original nonce
+left the port off. Both cold boots and all 40/150/350 ms restart checks
+negotiated 9 V. Loaded telemetry, sticky emergency and explicit recovery passed
+again with the BW600 set to 150 mA.
+
+On the same backplane, the fan console recorded FAN1 at 57.0 Hz at full duty,
+a 92% reliable running floor, and an 86% starting duty. Saving the 92–100%
+range without a boost survived cold boot. Separate checks on both fans
+rejected out-of-range requests and restored 95%/98% targets after manual
+release, lease expiry and cold boot. The CAN adapter remained connected during
+the host-silent checks. Two 1-Wire ROMs were exercised on a simulated bus.
+Evidence: local `deploy-smoke-20261128T170513Z-dMyU/summary.json`, Beads
+`rjp`, `afj`, `17z` and `0fv`.
+
 ## Common MCU, boot, and safe state
 
 - [ ] Confirm both boards boot the common STM32C092GCU6 bootloader and their
