@@ -156,7 +156,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         major: 0,
         minor: 1,
         patch: if cfg!(feature = "stable-bench") {
-            8
+            9
         } else if cfg!(feature = "persistent-settings") {
             7
         } else if cfg!(feature = "diag-watchdog-fans") {
@@ -168,6 +168,18 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         } else {
             0
         },
+    };
+    #[cfg(feature = "stable-bench")]
+    let rail_pgood = Input::new(p.PA3, Pull::None);
+    #[cfg(feature = "stable-bench")]
+    let mut status_sequence = 0;
+    #[cfg(feature = "stable-bench")]
+    let node_info = pdcan_protocol::NodeInfo {
+        node: NODE,
+        descriptor: DESCRIPTOR,
+        firmware: version,
+        bootloader: FirmwareVersion::ZERO,
+        partition_layout: PARTITION_LAYOUT_VERSION,
     };
     #[cfg(feature = "persistent-settings")]
     let mut recent = settings::RecentCommands::default();
@@ -390,13 +402,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             ExtendedId::new(raw.as_raw()).unwrap(),
             f.data(),
             embassy_stm32::uid::uid(),
-            pdcan_protocol::NodeInfo {
-                node: NODE,
-                descriptor: DESCRIPTOR,
-                firmware: version,
-                bootloader: FirmwareVersion::ZERO,
-                partition_layout: PARTITION_LAYOUT_VERSION,
-            },
+            node_info,
         ) {
             let _ = with_timeout(Duration::from_millis(50), bus.write_fd(&to_fd(reply))).await;
             continue;
@@ -407,6 +413,26 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         {
             use pdcan_protocol::ControlCommand as C;
             if req.node != NODE && req.node != pdcan_protocol::BROADCAST_NODE {
+                continue;
+            }
+            #[cfg(feature = "stable-bench")]
+            if req.command == C::RequestStatus {
+                let live = settings::LiveStatus {
+                    uptime_seconds: u32::try_from(embassy_time::Instant::now().as_secs())
+                        .unwrap_or(u32::MAX),
+                    output_enabled: false,
+                    power_good: rail_pgood.is_high(),
+                    restore_pending: false,
+                };
+                if let Some(frames) = settings.status(req, node_info, &mut status_sequence, live) {
+                    for frame in frames {
+                        let _ = embassy_time::with_timeout(
+                            Duration::from_millis(50),
+                            bus.write_fd(&to_fd(frame)),
+                        )
+                        .await;
+                    }
+                }
                 continue;
             }
             let result = if let Some(result) = recent.lookup(req) {

@@ -98,7 +98,7 @@ pub enum Commands {
     Assign(AssignArgs),
     /// Clear the persisted Node ID for a UID.
     ClearNode(ClearNodeArgs),
-    /// Request current state and identity from a node.
+    /// Request live state, board descriptor and versions. Use info or scan for the MCU UID.
     Status(StatusArgs),
     /// Change a carrier's persisted output and optional USB-PD policy.
     SetPolicy(SetPolicyArgs),

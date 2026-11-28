@@ -51,6 +51,16 @@ const STARTUP_PROFILE: pdcan_drivers::sw3538::FixedPdoPlan = pdcan_drivers::sw35
     current_20v_10ma: 500,
 };
 
+#[cfg(feature = "stable-bench")]
+fn to_fd(frame: pdcan_protocol::WireFrame) -> FdFrame {
+    let id = embedded_can::ExtendedId::new(frame.id().get()).unwrap();
+    FdFrame::new(
+        Header::new_fd(id.into(), frame.payload().len() as u8, false, true),
+        frame.payload(),
+    )
+    .unwrap()
+}
+
 fn startup_plan() -> Result<pdcan_drivers::sw3538::FixedPdoPlan, u8> {
     #[cfg(feature = "diag-policy-9v")]
     {
@@ -260,6 +270,16 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     let mut supervision = None;
     #[cfg(feature = "diag-policy-recovery")]
     let (mut poll_at, mut last_edge, mut first_error) = (embassy_time::Instant::now(), 0, None);
+    #[cfg(feature = "stable-bench")]
+    let mut status_sequence = 0;
+    #[cfg(feature = "stable-bench")]
+    let node_info = pdcan_protocol::NodeInfo {
+        node: 1,
+        descriptor: carrier_firmware::DESCRIPTOR,
+        firmware: carrier_firmware::update::VERSION,
+        bootloader: pdcan_types::FirmwareVersion::ZERO,
+        partition_layout: carrier_firmware::PARTITION_LAYOUT_VERSION,
+    };
     #[cfg(feature = "persistent-settings")]
     let mut recent = settings::RecentCommands::default();
     #[cfg(feature = "persistent-settings")]
@@ -420,20 +440,9 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                     pdcan_protocol::ExtendedId::new(id.as_raw()).unwrap(),
                     packet.data(),
                     embassy_stm32::uid::uid(),
-                    pdcan_protocol::NodeInfo {
-                        node: 1,
-                        descriptor: carrier_firmware::DESCRIPTOR,
-                        firmware: carrier_firmware::update::VERSION,
-                        bootloader: pdcan_types::FirmwareVersion::ZERO,
-                        partition_layout: carrier_firmware::PARTITION_LAYOUT_VERSION,
-                    },
+                    node_info,
                 ) {
-                    let id = embedded_can::ExtendedId::new(reply.id().get()).unwrap();
-                    let frame = FdFrame::new(
-                        Header::new_fd(id.into(), reply.payload().len() as u8, false, true),
-                        reply.payload(),
-                    )
-                    .unwrap();
+                    let frame = to_fd(reply);
                     let _ =
                         embassy_time::with_timeout(Duration::from_millis(50), bus.write_fd(&frame))
                             .await;
@@ -446,6 +455,28 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                 ) {
                     use pdcan_protocol::{CommandResult, ControlCommand as C};
                     if req.node != 1 && req.node != pdcan_protocol::BROADCAST_NODE {
+                        continue;
+                    }
+                    #[cfg(feature = "stable-bench")]
+                    if req.command == C::RequestStatus {
+                        let live = settings::LiveStatus {
+                            uptime_seconds: u32::try_from(embassy_time::Instant::now().as_secs())
+                                .unwrap_or(u32::MAX),
+                            output_enabled: enable.is_set_high(),
+                            power_good: pgood.is_high(),
+                            restore_pending: restore_at.is_some(),
+                        };
+                        if let Some(frames) =
+                            settings.status(req, node_info, &mut status_sequence, live)
+                        {
+                            for frame in frames {
+                                let _ = embassy_time::with_timeout(
+                                    Duration::from_millis(50),
+                                    bus.write_fd(&to_fd(frame)),
+                                )
+                                .await;
+                            }
+                        }
                         continue;
                     }
                     let result = if let Some(result) = recent.lookup(req) {

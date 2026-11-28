@@ -776,6 +776,8 @@ mod linux {
                     continue;
                 };
                 if let Ok(response) = decode_command_response(id, payload)
+                    && response.node == node.get()
+                    && response.request_target == pdcan_protocol::NODE_TARGET
                     && response.requester == options.requester
                     && response.request_id == options.request_id
                     && response.request_opcode == command.opcode()

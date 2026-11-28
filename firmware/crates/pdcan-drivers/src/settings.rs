@@ -5,6 +5,15 @@ use embedded_storage::nor_flash::NorFlash;
 use pdcan_protocol::{CommandResult as Error, ControlCommand, ControlRequest};
 use pdcan_types::{CarrierPolicy, PdLimits};
 
+/// Signals sampled when an addressed status request arrives.
+#[derive(Clone, Copy)]
+pub struct LiveStatus {
+    pub uptime_seconds: u32,
+    pub output_enabled: bool,
+    pub power_good: bool,
+    pub restore_pending: bool,
+}
+
 pub const OFFSET: u32 = 0x3e000;
 pub const SIZE: u32 = 8192;
 const PAGE: u32 = 2048;
@@ -154,6 +163,64 @@ impl<F: NorFlash> Store<F> {
     }
     pub fn healthy(&self) -> bool {
         self.healthy
+    }
+
+    /// A retry gets a fresh snapshot, even when settings writes are inhibited.
+    pub fn status(
+        &self,
+        req: ControlRequest,
+        info: pdcan_protocol::NodeInfo,
+        sequence: &mut u16,
+        live: LiveStatus,
+    ) -> Option<[pdcan_protocol::WireFrame; 3]> {
+        use pdcan_protocol::{NodeState, encode_node_info, encode_node_state};
+        use pdcan_types::{FaultFlags, ServiceState};
+
+        if req.node != info.node || req.command != ControlCommand::RequestStatus {
+            return None;
+        }
+        let mut faults = FaultFlags::NONE;
+        if !self.healthy {
+            faults = faults.union(FaultFlags::CONFIGURATION);
+        }
+        if self.latched {
+            faults = faults.union(FaultFlags::EMERGENCY_LATCHED);
+        }
+        if !live.power_good {
+            faults = faults.union(FaultFlags::HOUSEKEEPING_POWER_BAD);
+        }
+        let service = if faults != FaultFlags::NONE {
+            ServiceState::Faulted
+        } else if live.restore_pending {
+            ServiceState::Starting
+        } else {
+            match self.current {
+                Settings::Fans(_) => ServiceState::Enabled,
+                Settings::Carrier(_) if live.output_enabled => ServiceState::Enabled,
+                Settings::Carrier(policy) if policy.enabled => {
+                    // A saved enable failed or supervision removed the enable.
+                    faults = faults.union(FaultFlags::OUTPUT_POWER_BAD);
+                    ServiceState::Faulted
+                }
+                Settings::Carrier(_) => ServiceState::Disabled,
+            }
+        };
+        let state = NodeState {
+            node: info.node,
+            sequence: *sequence,
+            service,
+            faults,
+            uptime_seconds: live.uptime_seconds,
+            output_enabled: live.output_enabled,
+            power_good: live.power_good,
+            emergency_latched: self.latched,
+        };
+        *sequence = sequence.wrapping_add(1);
+        Some([
+            reply(info.node, req, Ok(())),
+            encode_node_state(state).expect("operational node ID"),
+            encode_node_info(info).expect("known board descriptor"),
+        ])
     }
 
     pub fn readback(&self, request: &[u8]) -> Option<[u8; 48]> {
@@ -459,6 +526,165 @@ mod tests {
             }),
         }
     }
+    fn status_info(node: u8, role: pdcan_types::NodeRole) -> pdcan_protocol::NodeInfo {
+        use pdcan_types::{
+            CapabilityFlags, CarrierProfile, FirmwareVersion, HardwareRevision, NodeDescriptor,
+            NodeRole, UpdateImpact,
+        };
+
+        let carrier = role == NodeRole::Carrier;
+        pdcan_protocol::NodeInfo {
+            node,
+            descriptor: NodeDescriptor {
+                role,
+                carrier_profile: carrier.then_some(CarrierProfile::Sw3538),
+                hardware_revision: HardwareRevision::REV_A,
+                capabilities: CapabilityFlags::FIRMWARE_UPDATE,
+                update_impact: UpdateImpact::Interrupt,
+                output_count: u8::from(carrier),
+                fan_count: if carrier { 0 } else { 2 },
+                external_temperature_capacity: 0,
+            },
+            firmware: FirmwareVersion {
+                major: 0,
+                minor: 1,
+                patch: if carrier { 23 } else { 9 },
+            },
+            bootloader: FirmwareVersion::ZERO,
+            partition_layout: 1,
+        }
+    }
+
+    #[test]
+    fn addressed_status_replays_a_fresh_read_only_snapshot_on_both_roles() {
+        use pdcan_protocol::{decode_command_response, decode_node_info, decode_node_state};
+        use pdcan_types::{FaultFlags, NodeRole, RequestId, RequesterId, ServiceState};
+        for (node, role, defaults, idle_service) in [
+            (
+                1,
+                NodeRole::Carrier,
+                Settings::CARRIER,
+                ServiceState::Disabled,
+            ),
+            (
+                2,
+                NodeRole::Backplane,
+                Settings::FANS,
+                ServiceState::Enabled,
+            ),
+        ] {
+            let info = status_info(node, role);
+            let req = ControlRequest {
+                node,
+                requester: RequesterId::PDCAN_DEFAULT,
+                request_id: RequestId(74),
+                command: ControlCommand::RequestStatus,
+            };
+            let live = LiveStatus {
+                uptime_seconds: 91,
+                power_good: true,
+                output_enabled: false,
+                restore_pending: false,
+            };
+            let mut store = Store::open(Flash::default(), defaults);
+            let mut sequence = u16::MAX;
+            assert!(
+                store
+                    .status(ControlRequest { node: 3, ..req }, info, &mut sequence, live)
+                    .is_none()
+            );
+            assert!(
+                store
+                    .status(
+                        ControlRequest {
+                            command: ControlCommand::AcknowledgeEmergency,
+                            ..req
+                        },
+                        info,
+                        &mut sequence,
+                        live
+                    )
+                    .is_none()
+            );
+            let [ack, state, board] = store.status(req, info, &mut sequence, live).unwrap();
+            let ack = decode_command_response(ack.id(), ack.payload()).unwrap();
+            assert_eq!(ack.node, node);
+            assert_eq!(ack.requester, req.requester);
+            assert_eq!(ack.request_id, req.request_id);
+            assert_eq!(ack.request_opcode, req.command.opcode());
+            assert_eq!(ack.request_target, pdcan_protocol::NODE_TARGET);
+            assert_eq!(ack.result, Error::Ok);
+            let state = decode_node_state(state.id(), state.payload()).unwrap();
+            assert_eq!(state.service, idle_service);
+            assert_eq!(state.sequence, u16::MAX);
+            assert!(state.power_good && !state.emergency_latched && !state.output_enabled);
+            assert_eq!(state.uptime_seconds, 91);
+            assert_eq!(decode_node_info(board.id(), board.payload()).unwrap(), info);
+            assert_eq!(store.flash.mutations, 0);
+            store.command(ControlCommand::EmergencyDisable).unwrap();
+            let mutations = store.flash.mutations;
+            let [_, state, _] = store
+                .status(
+                    req,
+                    info,
+                    &mut sequence,
+                    LiveStatus {
+                        power_good: false,
+                        ..live
+                    },
+                )
+                .unwrap();
+            let state = decode_node_state(state.id(), state.payload()).unwrap();
+            assert_eq!(state.sequence, 0);
+            assert!(state.emergency_latched);
+            assert_eq!(state.service, ServiceState::Faulted);
+            assert_eq!(
+                state.faults,
+                FaultFlags::EMERGENCY_LATCHED.union(FaultFlags::HOUSEKEEPING_POWER_BAD)
+            );
+            assert_eq!(store.flash.mutations, mutations);
+        }
+    }
+
+    #[test]
+    fn carrier_status_distinguishes_restoring_and_failed_enable_from_powered() {
+        use pdcan_types::{FaultFlags, NodeRole, ServiceState};
+        let mut store = Store::open(Flash::default(), Settings::CARRIER);
+        store
+            .command(ControlCommand::SetCarrierPolicy(limited()))
+            .unwrap();
+        let info = status_info(1, NodeRole::Carrier);
+        let req = ControlRequest {
+            node: 1,
+            requester: pdcan_types::RequesterId::PDCAN_DEFAULT,
+            request_id: pdcan_types::RequestId(1),
+            command: ControlCommand::RequestStatus,
+        };
+        for (restore_pending, output_enabled, service, faults) in [
+            (true, false, ServiceState::Starting, FaultFlags::NONE),
+            (false, true, ServiceState::Enabled, FaultFlags::NONE),
+            (
+                false,
+                false,
+                ServiceState::Faulted,
+                FaultFlags::OUTPUT_POWER_BAD,
+            ),
+        ] {
+            let live = LiveStatus {
+                uptime_seconds: 61,
+                output_enabled,
+                power_good: true,
+                restore_pending,
+            };
+            let [_, frame, _] = store.status(req, info, &mut 0, live).unwrap();
+            let state = pdcan_protocol::decode_node_state(frame.id(), frame.payload()).unwrap();
+            assert_eq!(
+                (state.service, state.output_enabled, state.faults),
+                (service, output_enabled, faults)
+            );
+        }
+    }
+
     #[test]
     fn late_retry_cannot_reapply_enable_after_emergency() {
         let mut recent = RecentCommands::default();

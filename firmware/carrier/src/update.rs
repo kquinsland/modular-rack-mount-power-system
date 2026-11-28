@@ -23,9 +23,9 @@ pub const VERSION: FirmwareVersion = FirmwareVersion {
     major: 0,
     minor: 1,
     patch: if cfg!(feature = "diag-startup-trace") {
-        22
+        24
     } else if cfg!(feature = "stable-bench") {
-        21
+        23
     } else if cfg!(feature = "persistent-settings") {
         17
     } else if cfg!(feature = "diag-watchdog-trial") {

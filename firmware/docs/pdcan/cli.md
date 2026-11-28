@@ -72,8 +72,14 @@ includes its fan label and physical header.
 
 ### Persistent settings on the Rev A bench
 
-The Rev A `stable-bench` applications include persistent settings and reply to
-`pdcan scan` and `pdcan status NODE` with the MCU UID and board descriptor.
+Use `pdcan scan` for the MCU UID and board descriptor. On the Rev A carrier
+from 0.1.23 and backplane from 0.1.9, `pdcan status NODE` reports live node
+state and board info including firmware version. The status exchange carries
+no UID. Carrier `output_enabled` samples the MOD1 enable GPIO and
+`power_good` samples BUCK_PGOOD (PA8). A negotiated USB voltage can be read
+separately. The backplane has no switched output, so its `output_enabled`
+is false and `power_good` samples PGOOD_12V (PA3). A latched emergency or
+unhealthy configuration sets a fault even when the board keeps answering CAN.
 The carrier uses fixed node 1 and the backplane uses fixed node 2. Use one
 of each on this bus. The bootloader version field is zero because these boards
 cannot read the installed bootloader version through an application interface.
@@ -213,6 +219,10 @@ The timestamped JSONL log retains raw samples, duty changes, phase transitions,
 errors, and results. The routine does not persist or enable a startup boost.
 
 ## Diagnostic I2C access
+
+The raw `diag i2c` and `diag reg` operations require a raw-access diagnostic
+image. Rev A `stable-bench` firmware filters these requests and the CLI will
+time out. Use its named INA237, MOD1 and settings diagnostics for readback.
 
 Select the local I2C bus with `--node 1` (carrier) or `--node 2` (backplane).
 Supply the peripheral's unshifted 7-bit address for every register operation or

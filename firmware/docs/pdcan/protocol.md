@@ -82,6 +82,11 @@ The DBC defines byte offsets and scaling for these payloads. Rust codecs remain
 authoritative where DBC cannot express invariants such as optional-field
 zeroing, target/profile compatibility, or commissioning tokens.
 
+An addressed `REQUEST_STATUS` returns a correlated `COMMAND_RESPONSE`
+followed by `NODE_STATE` and `NODE_INFO` from that node. A repeat request
+takes a fresh snapshot. The latter two frames identify the responding node by
+CAN node ID. Use discovery to obtain its MCU UID.
+
 ## Discovery and capabilities
 
 Discovery reports the STM32 96-bit UID, optional Node ID, commissioning state,
