@@ -74,4 +74,5 @@ mod tests {
         assert_eq!(INA237_CONFIG.adc_range, AdcRange::Wide);
     }
 }
+pub mod restart;
 pub mod update;

@@ -12,6 +12,39 @@ use pdcan_drivers::{
 use pdcan_protocol::CommandResult;
 use pdcan_types::CarrierPolicy;
 
+/// Track the GPIO edge itself. A repeated disable while already low does not
+/// extend cooldown. After reset we can only guarantee off time since pin initialization.
+pub struct ModuleEnable<'d> {
+    pin: Output<'d>,
+    off: carrier_firmware::restart::MinimumOff,
+}
+
+impl<'d> ModuleEnable<'d> {
+    pub fn new(pin: Output<'d>) -> Self {
+        Self {
+            pin,
+            off: carrier_firmware::restart::MinimumOff::new(Instant::now().as_micros()),
+        }
+    }
+    pub fn set_low(&mut self) {
+        let was_high = self.pin.is_set_high();
+        self.pin.set_low();
+        self.off.observe_low(was_high, Instant::now().as_micros());
+    }
+    pub fn set_high(&mut self) {
+        self.pin.set_high();
+    }
+    pub fn is_set_high(&self) -> bool {
+        self.pin.is_set_high()
+    }
+    pub fn is_set_low(&self) -> bool {
+        self.pin.is_set_low()
+    }
+    pub fn eligible(&self) -> bool {
+        self.is_set_high() || self.off.eligible(Instant::now().as_micros())
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 #[repr(u8)]
 pub enum Stage {
@@ -135,12 +168,15 @@ async fn preflight(
 pub async fn enable_policy(
     trace: &mut StartupTrace,
     policy: CarrierPolicy,
-    enable: &mut Output<'_>,
+    enable: &mut ModuleEnable<'_>,
     pgood: &Input<'_>,
     ina: &Ina237,
     module: &mut Sw3538,
     bus: &mut I2c<'_, Async, Master>,
 ) -> Result<LivePortPolicy, CommandResult> {
+    if !enable.eligible() {
+        return Err(CommandResult::NotReady);
+    }
     let plan = FixedPdoPlan::from_policy(policy).map_err(|_| CommandResult::InvalidArgument)?;
     if !preflight(trace, pgood, ina, bus).await {
         enable.set_low();

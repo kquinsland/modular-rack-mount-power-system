@@ -48,7 +48,7 @@ const STARTUP_PROFILE: pdcan_drivers::sw3538::FixedPdoPlan = pdcan_drivers::sw35
     current_20v_10ma: 500,
 };
 
-#[cfg(feature = "stable-bench")]
+#[cfg(feature = "persistent-settings")]
 fn to_fd(frame: pdcan_protocol::WireFrame) -> FdFrame {
     let id = embedded_can::ExtendedId::new(frame.id().get()).unwrap();
     FdFrame::new(
@@ -156,7 +156,11 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     );
     #[cfg(feature = "diag-irq-test")]
     irq_observer::start(spawner, p.PC6, p.EXTI6);
-    let mut enable = Output::new(p.PB3, initial_level, Speed::Low);
+    let enable = Output::new(p.PB3, initial_level, Speed::Low);
+    #[cfg(feature = "persistent-settings")]
+    let mut enable = persistent::ModuleEnable::new(enable);
+    #[cfg(not(feature = "persistent-settings"))]
+    let mut enable = enable;
     #[cfg(feature = "diag-confirm-trial")]
     let mut watchdog = {
         let mut watchdog = embassy_stm32::wdg::IndependentWatchdog::new(p.IWDG, 2_000_000);
@@ -288,6 +292,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     #[cfg(feature = "persistent-settings")]
     let mut recent = settings::RecentCommands::default();
     #[cfg(feature = "persistent-settings")]
+    let mut deferred = carrier_firmware::restart::DeferredEnable::default();
+    #[cfg(feature = "persistent-settings")]
     let mut startup_trace = persistent::StartupTrace::default();
     #[cfg(feature = "persistent-settings")]
     let mut restore_at = {
@@ -306,9 +312,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let mut updater = carrier_firmware::update::receiver(partitions.dfu, writable);
     #[cfg(feature = "diag-watchdog-running")]
     let mut fault_deadline = None;
-    loop {
+    #[cfg_attr(not(feature = "diag-confirm-trial"), allow(unused_labels))]
+    'service: loop {
         #[cfg(feature = "diag-confirm-trial")]
-        let received = {
+        let received = 'receive: {
             // Allow the host to witness the trial version, then expire the real
             // IWDG. A normal application never enters this bench-only path.
             #[cfg(feature = "diag-watchdog-trial")]
@@ -352,6 +359,17 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
             #[cfg(feature = "persistent-settings")]
             {
+                if !pgood.is_high() {
+                    deferred.cancel(pdcan_protocol::CommandResult::HardwareFault, &mut recent);
+                }
+                if let Some((req, reason)) = deferred.take_cancellation() {
+                    let response = settings::reply(NODE, req, Err(reason));
+                    let _ = embassy_time::with_timeout(
+                        Duration::from_millis(20),
+                        bus.write_fd(&to_fd(response)),
+                    )
+                    .await;
+                }
                 if !pgood.is_high() && enable.is_set_high() {
                     startup_trace.finish(
                         persistent::Stop::PgoodAfterEnable,
@@ -360,7 +378,9 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     enable.set_low();
                     supervision = None;
                 }
-                if restore_at.is_some_and(|when| embassy_time::Instant::now() >= when) {
+                if enable.eligible()
+                    && restore_at.is_some_and(|when| embassy_time::Instant::now() >= when)
+                {
                     restore_at = None;
                     let Settings::Carrier(policy) = settings.settings() else {
                         unreachable!()
@@ -424,17 +444,28 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 }
                 timeout = Duration::from_millis(20);
             }
+            #[cfg(feature = "persistent-settings")]
+            {
+                if let Some(req) = deferred.due(enable.eligible()) {
+                    // Re-enter the normal addressed command path for validation, persistence,
+                    // verified startup, deduplication and the original correlated result.
+                    let frame = pdcan_protocol::encode_control_request(req).unwrap();
+                    break 'receive Ok(to_fd(frame));
+                }
+                if deferred.waiting() || restore_at.is_some() {
+                    timeout = timeout.min(Duration::from_millis(10));
+                }
+            }
             let Ok(result) = embassy_time::with_timeout(timeout, bus.read_fd()).await else {
-                continue;
+                continue 'service;
             };
-            result
+            break 'receive result.map(|rx| rx.frame);
         };
         #[cfg(not(feature = "diag-confirm-trial"))]
-        let received = bus.read_fd().await;
-        let Ok(rx) = received else {
+        let received = bus.read_fd().await.map(|rx| rx.frame);
+        let Ok(packet) = received else {
             continue;
         };
-        let packet = &rx.frame;
         if let embedded_can::Id::Extended(id) = packet.id() {
             if packet.header().fdcan()
                 && packet.header().bit_rate_switching()
@@ -458,6 +489,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     pdcan_protocol::ExtendedId::new(id.as_raw()).unwrap(),
                     packet.data(),
                 ) {
+                    use carrier_firmware::restart::Dispatch;
                     use pdcan_protocol::{CommandResult, ControlCommand as C};
                     if req.node != NODE && req.node != pdcan_protocol::BROADCAST_NODE {
                         continue;
@@ -469,7 +501,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                                 .unwrap_or(u32::MAX),
                             output_enabled: enable.is_set_high(),
                             power_good: pgood.is_high(),
-                            restore_pending: restore_at.is_some(),
+                            restore_pending: restore_at.is_some() || deferred.waiting(),
                         };
                         if let Some(frames) =
                             settings.status(req, node_info, &mut status_sequence, live)
@@ -484,68 +516,77 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                         }
                         continue;
                     }
-                    let result = if let Some(result) = recent.lookup(req) {
-                        result
-                    } else {
-                        let old = settings.settings();
-                        if req.command == C::EmergencyDisable {
-                            enable.set_low();
-                            supervision = None;
+                    let need_wait =
+                        !enable.eligible() && writable && pgood.is_high() && !settings.inhibited();
+                    let result = match deferred.dispatch(req, need_wait, &mut recent) {
+                        Dispatch::Wait => {
                             restore_at = None;
+                            continue;
                         }
-                        let mut result = if !pgood.is_high()
-                            && (req.command == C::AcknowledgeEmergency
-                                || matches!(req.command,C::SetCarrierPolicy(p) if p.enabled))
-                        {
-                            Err(CommandResult::HardwareFault)
-                        } else if writable || req.command == C::EmergencyDisable {
-                            settings.command(req.command)
-                        } else {
-                            Err(CommandResult::NotReady)
-                        };
-                        if settings.inhibited() {
-                            enable.set_low();
-                            supervision = None;
-                            restore_at = None;
-                        } else if result.is_ok() && matches!(req.command, C::SetCarrierPolicy(_)) {
-                            restore_at = None;
-                            let Settings::Carrier(policy) = settings.settings() else {
-                                unreachable!()
-                            };
-                            if !policy.enabled {
+                        Dispatch::Reply(result) => result,
+                        Dispatch::Execute => {
+                            let old = settings.settings();
+                            if req.command == C::EmergencyDisable {
                                 enable.set_low();
                                 supervision = None;
-                            } else if !enable.is_set_high() || old != settings.settings() {
-                                startup_trace.begin(2);
-                                let applied = persistent::enable_policy(
-                                    &mut startup_trace,
-                                    policy,
-                                    &mut enable,
-                                    &pgood,
-                                    &ina,
-                                    &mut module,
-                                    &mut i2c,
-                                )
-                                .await;
-                                result = applied.as_ref().map(|_| ()).map_err(|e| *e);
-                                if applied.is_err() {
-                                    // A rejected explicit enable must not become a future cold-start enable.
-                                    let disabled = pdcan_types::CarrierPolicy {
-                                        enabled: false,
-                                        ..policy
-                                    };
-                                    if let Err(storage) =
-                                        settings.command(C::SetCarrierPolicy(disabled))
-                                    {
-                                        result = Err(storage);
-                                    }
-                                }
-                                supervision = applied.ok();
-                                first_error = None;
+                                restore_at = None;
                             }
+                            let mut result = if !pgood.is_high()
+                                && (req.command == C::AcknowledgeEmergency
+                                    || matches!(req.command,C::SetCarrierPolicy(p) if p.enabled))
+                            {
+                                Err(CommandResult::HardwareFault)
+                            } else if writable || req.command == C::EmergencyDisable {
+                                settings.command(req.command)
+                            } else {
+                                Err(CommandResult::NotReady)
+                            };
+                            if settings.inhibited() {
+                                enable.set_low();
+                                supervision = None;
+                                restore_at = None;
+                            } else if result.is_ok()
+                                && matches!(req.command, C::SetCarrierPolicy(_))
+                            {
+                                restore_at = None;
+                                let Settings::Carrier(policy) = settings.settings() else {
+                                    unreachable!()
+                                };
+                                if !policy.enabled {
+                                    enable.set_low();
+                                    supervision = None;
+                                } else if !enable.is_set_high() || old != settings.settings() {
+                                    startup_trace.begin(2);
+                                    let applied = persistent::enable_policy(
+                                        &mut startup_trace,
+                                        policy,
+                                        &mut enable,
+                                        &pgood,
+                                        &ina,
+                                        &mut module,
+                                        &mut i2c,
+                                    )
+                                    .await;
+                                    result = applied.as_ref().map(|_| ()).map_err(|e| *e);
+                                    if applied.is_err() {
+                                        // A rejected explicit enable must not become a future cold-start enable.
+                                        let disabled = pdcan_types::CarrierPolicy {
+                                            enabled: false,
+                                            ..policy
+                                        };
+                                        if let Err(storage) =
+                                            settings.command(C::SetCarrierPolicy(disabled))
+                                        {
+                                            result = Err(storage);
+                                        }
+                                    }
+                                    supervision = applied.ok();
+                                    first_error = None;
+                                }
+                            }
+                            recent.remember(req, result);
+                            result
                         }
-                        recent.remember(req, result);
-                        result
                     };
                     let response = settings::reply(NODE, req, result);
                     let frame = FdFrame::new(
@@ -588,6 +629,26 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                         frame.payload(),
                     )
                 {
+                    #[cfg(feature = "persistent-settings")]
+                    if deferred.waiting()
+                        && let Ok(ack) =
+                            pdcan_protocol::decode_firmware_ack(frame.id(), frame.payload())
+                        && ack.error == pdcan_types::UpdateError::None
+                        && matches!(
+                            ack.state,
+                            pdcan_types::UpdateState::Receiving
+                                | pdcan_types::UpdateState::Activating
+                        )
+                    {
+                        deferred.cancel(pdcan_protocol::CommandResult::NotReady, &mut recent);
+                        if let Some((req, reason)) = deferred.take_cancellation() {
+                            let _ = embassy_time::with_timeout(
+                                Duration::from_millis(20),
+                                bus.write_fd(&to_fd(settings::reply(NODE, req, Err(reason)))),
+                            )
+                            .await;
+                        }
+                    }
                     bus.write_fd(&reply).await;
                     if updater.activating() {
                         // Bound ACK drain even when the host disconnects mid-activation.

@@ -257,8 +257,12 @@ class Acceptance(Recorder):
             witnesses = list(struct.unpack_from("<HHH", snapshot, 39))
             require(after == [0, 1] and witnesses == [0, 8, 0x124],
                     f"Protected write verification failed: {after}, {witnesses}")
-        finally:
-            self.reg("write", 0x124, 8)
+        except Exception:
+            # A failed witness leaves the selected bank uncertain. Drop MOD1
+            # power before trying another register transaction.
+            self.call("diag", "off")
+            raise
+        self.reg("write", 0x124, 8)
         restored = [self.reg("read", reg)[0] for reg in (0x24, 0x124)]
         require(restored == before, "Extended voltage mask restoration failed")
         return dict(after=after, witnesses=witnesses, restored=restored)
