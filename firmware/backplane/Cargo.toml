@@ -7,7 +7,7 @@ build = "build.rs"
 
 [features]
 deploy = ["firmware-bin", "embedded-can", "stable-bench"]
-stable-bench = ["persistent-settings"]
+stable-bench = ["persistent-settings", "dep:backplane-block-handoff"]
 persistent-settings = ["diag-loaded-update", "embassy-stm32/unstable-pac"]
 rate-control = []
 rate-4m = []
@@ -29,6 +29,7 @@ firmware-bin = [
 ]
 
 [dependencies]
+backplane-block-handoff = { path = "../crates/backplane-block-handoff", optional = true }
 pdcan-update-receiver = { path = "../crates/pdcan-update-receiver" }
 embedded-can = { version = "0.4", optional = true }
 embassy-embedded-hal = { version = "0.6", optional = true }

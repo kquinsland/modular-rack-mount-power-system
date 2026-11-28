@@ -631,6 +631,9 @@ mod tests {
                 patch: if carrier { 23 } else { 9 },
             },
             bootloader: FirmwareVersion::ZERO,
+            firmware_build: None,
+            bootloader_build: None,
+            hardware_design: None,
             partition_layout: 1,
         }
     }

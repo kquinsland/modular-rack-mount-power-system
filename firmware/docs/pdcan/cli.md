@@ -18,6 +18,67 @@ options, defaults, possible values, conflicts, required argument groups, and
 successful-output contracts where declared. Clap remains authoritative for
 parsing.
 
+## Deployment files and aliases
+
+Each YAML file describes one CAN bus. `pdcan scan` prints the current bus inventory.
+Use `scan --save` to create or update the selected deployment file. Selection priority is
+`--config PATH`, then `PD_CAN_CONFIG`, then `$XDG_CONFIG_HOME/pdcan/config.yaml`.
+The default with no absolute XDG config directory is `~/.config/pdcan/config.yaml`.
+An explicit `--interface` overrides the saved interface for that invocation.
+
+```sh
+pdcan scan --save
+pdcan doctor
+pdcan config schema > pdcan-config.schema.json
+pdcan config validate
+pdcan --config ~/.config/pdcan/mini_rack.yaml -i can1 scan --save
+```
+
+Use an editor to add aliases to discovered UIDs and child 1-Wire ROMs. For example,
+this deployment has one backplane and an intake temperature probe.
+
+```yaml
+schema_version: 1
+interface: can0
+nodes:
+  '510028000e50425551333020':
+    alias: rack-top
+    observed:
+      at: '2026-11-28T12:30:00Z'
+      node_id: 32
+      role: backplane
+      hardware_revision: 1
+      firmware_version: 0.1.10+abcdef01
+    onewire:
+      '280102030405069e':
+        alias: intake
+        last_seen_at: '2026-11-28T12:30:00Z'
+```
+
+`observed` describes the last saved scan. Subsequent scans preserve labels, comments,
+manual surveys and entries for equipment that was offline. Child ROMs come from
+passive 1-Wire temperature reports during the observation window (3.5 seconds by
+default, adjustable with `--observe-ms`). I²C probing requires an explicit diagnostic
+command. Firmware build provenance and physical slot observations appear when
+reported by the hardware.
+
+```sh
+pdcan status rack-top
+pdcan status uid:510028000e50425551333020
+pdcan monitor --sensor intake --format jsonl --count 3
+pdcan diag --node rack-top backplane-fan-tach
+pdcan doctor --live --json
+```
+
+An alias or UID selects an immutable board identity. The CLI discovers its current
+address for operational commands and refuses an ambiguous or unassigned route.
+A numeric target such as `pdcan status 32` uses that address directly. Raw UIDs
+and addresses work without a deployment file. Use `pdcan assign UID 17` to claim a
+temporary individual address for a standalone carrier. `doctor` shows effective
+values and their sources offline. Add `--live` for missing boards, changed addresses,
+address conflicts and reported allocation faults. `config validate` also checks
+cross-references and alias uniqueness.
+
 ## Common operations
 
 ```sh
@@ -45,7 +106,9 @@ The button identifies a board independently of LED1 and its output policy.
 
 ### Survey rack placement
 
-`pdcan topology build --output rack.yaml` scans the bus and walks physical
+`pdcan topology build` stores the manual survey in the selected deployment. For a
+separate rack inventory use `pdcan topology build --output rack.yaml`. Import an
+existing standalone survey with `pdcan topology import rack.yaml`. The wizard scans the bus and walks physical
 slots 1 through 6 on a selected Rev A backplane. If several backplanes reply,
 select one by UID or type `all`. At the prompt for an occupied slot, press the
 carrier button and confirm the displayed UID. On the bench carrier, momentarily
@@ -80,10 +143,10 @@ no UID. Carrier `output_enabled` samples the MOD1 enable GPIO and
 separately. The backplane has no switched output, so its `output_enabled`
 is false and `power_good` samples PGOOD_12V (PA3). A latched emergency or
 unhealthy configuration sets a fault even when the board keeps answering CAN.
-The carrier uses fixed node 1 and the backplane uses fixed node 2. Use one
-of each on this bus. The bootloader version field is zero because these boards
-cannot read the installed bootloader version through an application interface.
-Both builds use the CONFIG flash partition.
+Earlier bench builds used fixed addresses 1 and 2. Deployable firmware claims
+volatile addresses. Obtain the current addresses with `pdcan scan`, or use
+deployment aliases. An unknown installed bootloader version is omitted from
+the deployment snapshot. Both boards use the CONFIG flash partition.
 Build the normal applications from `firmware/`.
 
 ```sh
@@ -117,7 +180,7 @@ and verifying the PDOs. On timeout the carrier drops PD_ENABLE and reports
 NotReady. An explicit enable can retry on the still-powered rack. A
 watchdog reset leaves MOD1 off and drives both fans at full duty on the
 affected board. Each backplane setting is a fixed duty, with FAN1 on J9 and
-FAN2 on J11. Interactive calibration remains temporary.
+FAN2 on J11. A manual duty override is temporary. The calibration console can save a fan policy.
 
 ```sh
 pdcan emergency-disable 1
@@ -273,7 +336,7 @@ The raw `diag i2c` and `diag reg` operations require a raw-access diagnostic
 image. Rev A `stable-bench` firmware filters these requests and the CLI will
 time out. Use its named INA237, MOD1 and settings diagnostics for readback.
 
-Select the local I2C bus with `--node 1` (carrier) or `--node 2` (backplane).
+Select the board with `--node UID`, its deployment alias, or its current numeric address.
 Supply the peripheral's unshifted 7-bit address for every register operation or
 raw transfer. The scan probes addresses 0x08 through 0x77 with address-only
 writes and reports which ones acknowledge. Limit the range with `--first` and

@@ -4,20 +4,23 @@
 extern crate std;
 
 use pdcan_types::{
-    CapabilityFlags, CarrierBinding, CarrierPolicy, CarrierProfile, CommissioningState, FanConfig,
-    FanId, FaultFlags, FirmwareVersion, HardwareRevision, ImageTarget, NodeDescriptor, NodeId,
-    NodeRole, NodeUid, PdLimits, PowerReading, PowerSource, RequestId, RequesterId, SampleStatus,
-    ServiceState, Sha256Digest, SlotIndex, TemperatureReading, TemperatureSensorId,
-    TemperatureSource, UpdateError, UpdateImpact, UpdateManifest, UpdateSessionId, UpdateState,
+    BuildStamp, CapabilityFlags, CarrierBinding, CarrierPolicy, CarrierProfile, CommissioningState,
+    CommitHash, FanConfig, FanId, FaultFlags, FirmwareVersion, HardwareRevision, ImageTarget,
+    NodeDescriptor, NodeId, NodeRole, NodeUid, PdLimits, PowerReading, PowerSource, RequestId,
+    RequesterId, SampleStatus, ServiceState, Sha256Digest, SlotIndex, TemperatureReading,
+    TemperatureSensorId, TemperatureSource, UpdateError, UpdateImpact, UpdateManifest,
+    UpdateSessionId, UpdateState,
 };
 
+pub mod allocation;
 pub mod diag;
+pub mod slots;
 
 pub const EXTENDED_ID_MASK: u32 = 0x1FFF_FFFF;
 pub const BROADCAST_NODE: u8 = 0;
 pub const INVALID_NODE: u8 = 0xFF;
 pub const NODE_TARGET: u8 = 0x0F;
-pub const PROTOCOL_MAJOR: u8 = 1;
+pub const PROTOCOL_MAJOR: u8 = 2;
 pub const PROTOCOL_MINOR: u8 = 0;
 pub const FIRMWARE_CHUNK_BYTES: usize = 48;
 pub const FIRMWARE_WINDOW_FRAMES: u8 = 8;
@@ -71,6 +74,7 @@ pub mod commissioning_opcode {
     pub const ASSIGN_NODE: u8 = 4;
     pub const CLEAR_NODE: u8 = 5;
     pub const RESULT: u8 = 6;
+    pub const UNASSIGNED_BUTTON: u8 = 8;
 }
 
 const PRIORITY_SHIFT: u32 = 26;
@@ -412,7 +416,7 @@ pub const MESSAGE_DEFINITIONS: &[MessageDefinition] = &[
         management_opcode::NODE_INFO,
         5,
         TargetKind::Node,
-        32,
+        48,
         false,
         false,
         MessageSender::Node,
@@ -604,6 +608,36 @@ pub const MESSAGE_DEFINITIONS: &[MessageDefinition] = &[
         true,
         MessageSender::Node,
     ),
+    message(
+        "ALLOCATION_FAULT",
+        MessageClass::Commissioning,
+        allocation::FAULT_OPCODE,
+        6,
+        TargetKind::Commissioning,
+        24,
+        true,
+        false,
+        MessageSender::Node,
+    ),
+    message(
+        "UNASSIGNED_BUTTON",
+        MessageClass::Commissioning,
+        commissioning_opcode::UNASSIGNED_BUTTON,
+        6,
+        TargetKind::Commissioning,
+        12,
+        false,
+        false,
+        MessageSender::Node,
+    ),
+    slots::definition("SLOT_START", 16, 24),
+    slots::definition("SLOT_PROBE", 17, 24),
+    slots::definition("SLOT_SEEN", 18, 48),
+    slots::definition("SLOT_ASSIGN", 19, 48),
+    slots::definition("SLOT_CONFIRM", 20, 48),
+    slots::definition("SLOT_END", 21, 24),
+    slots::definition("SLOT_RECALL", 22, 20),
+    slots::definition("SLOT_RECALL_REPLY", 23, 48),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1237,6 +1271,9 @@ pub struct NodeInfo {
     pub descriptor: NodeDescriptor,
     pub firmware: FirmwareVersion,
     pub bootloader: FirmwareVersion,
+    pub firmware_build: Option<BuildStamp>,
+    pub bootloader_build: Option<BuildStamp>,
+    pub hardware_design: Option<CommitHash>,
     pub partition_layout: u8,
 }
 
@@ -1249,8 +1286,8 @@ pub fn encode_node_info(info: NodeInfo) -> Result<WireFrame, CodecError> {
         NODE_TARGET,
         management_opcode::NODE_INFO,
     )?;
-    let mut payload = [0; 32];
-    encode_node_info_payload(info, &mut payload)?;
+    let mut payload = [0; 48];
+    encode_node_info_payload(info, &mut payload[..40])?;
     WireFrame::new(header.encode(), &payload).map_err(Into::into)
 }
 
@@ -1261,9 +1298,10 @@ pub fn decode_node_info(id: ExtendedId, payload: &[u8]) -> Result<NodeInfo, Code
         MessageClass::Management,
         management_opcode::NODE_INFO,
         5,
-        32,
+        48,
     )?;
-    decode_node_info_payload(header.node, payload)
+    require_zero_range(payload, 40, 48)?;
+    decode_node_info_payload(header.node, &payload[..40])
 }
 
 fn encode_node_info_payload(info: NodeInfo, payload: &mut [u8]) -> Result<(), CodecError> {
@@ -1284,12 +1322,36 @@ fn encode_node_info_payload(info: NodeInfo, payload: &mut [u8]) -> Result<(), Co
     payload[15] = info.partition_layout;
     write_version(info.firmware, payload, 16);
     write_version(info.bootloader, payload, 22);
+    // Share byte 3 with update impact (bits 0..1). Each build has a presence
+    // and dirty bit. Hashes are the first four Git object ID bytes in order.
+    for (stamp, offset, first_bit) in [(info.firmware_build, 28, 2), (info.bootloader_build, 32, 4)]
+    {
+        if let Some(stamp) = stamp {
+            payload[3] |= (1 | (u8::from(stamp.dirty) << 1)) << first_bit;
+            payload[offset..offset + 4].copy_from_slice(&stamp.commit.0);
+        }
+    }
+    if let Some(commit) = info.hardware_design {
+        payload[3] |= 1 << 6;
+        payload[36..40].copy_from_slice(&commit.0);
+    }
     Ok(())
 }
 
 fn decode_node_info_payload(node: u8, payload: &[u8]) -> Result<NodeInfo, CodecError> {
-    require_len(payload, 32)?;
-    require_zero_range(payload, 28, 32)?;
+    require_len(payload, 40)?;
+    let flags = payload[3];
+    if flags & 0x80 != 0 {
+        return Err(PayloadError::InvalidDescriptor.into());
+    }
+    let firmware_build = read_build(payload, 28, flags >> 2)?;
+    let bootloader_build = read_build(payload, 32, flags >> 4)?;
+    let hardware_design = if flags & (1 << 6) == 0 {
+        require_zero_range(payload, 36, 40)?;
+        None
+    } else {
+        Some(CommitHash(payload[36..40].try_into().unwrap()))
+    };
     let role = NodeRole::try_from(payload[0]).map_err(|error| PayloadError::InvalidValue {
         offset: 0,
         value: error.0,
@@ -1313,7 +1375,7 @@ fn decode_node_info_payload(node: u8, payload: &[u8]) -> Result<NodeInfo, CodecE
                 value: error.0,
             }
         })?,
-        update_impact: UpdateImpact::try_from(payload[3]).map_err(|error| {
+        update_impact: UpdateImpact::try_from(flags & 3).map_err(|error| {
             PayloadError::InvalidValue {
                 offset: 3,
                 value: error.0,
@@ -1333,7 +1395,24 @@ fn decode_node_info_payload(node: u8, payload: &[u8]) -> Result<NodeInfo, CodecE
         partition_layout: payload[15],
         firmware: read_version(payload, 16),
         bootloader: read_version(payload, 22),
+        firmware_build,
+        bootloader_build,
+        hardware_design,
     })
+}
+
+fn read_build(payload: &[u8], offset: usize, flags: u8) -> Result<Option<BuildStamp>, CodecError> {
+    match flags & 3 {
+        0 => {
+            require_zero_range(payload, offset, offset + 4)?;
+            Ok(None)
+        }
+        1 | 3 => Ok(Some(BuildStamp {
+            commit: CommitHash(payload[offset..offset + 4].try_into().unwrap()),
+            dirty: flags & 2 != 0,
+        })),
+        _ => Err(PayloadError::InvalidDescriptor.into()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1394,6 +1473,15 @@ pub fn decode_heartbeat(id: ExtendedId, payload: &[u8]) -> Result<Heartbeat, Cod
 
 /// Unsolicited physical identification. One message per debounced press.
 pub fn encode_button_press(node: u8, uid: NodeUid) -> Result<WireFrame, CodecError> {
+    if node == BROADCAST_NODE {
+        let id = CommissioningHeader::new(
+            6,
+            commissioning_token(uid, 0),
+            RequesterId::PROTOCOL,
+            commissioning_opcode::UNASSIGNED_BUTTON,
+        )?;
+        return WireFrame::new(id.encode(), uid.as_bytes()).map_err(Into::into);
+    }
     require_operational_node(node)?;
     let h = protocol_header(
         5,
@@ -1404,7 +1492,21 @@ pub fn encode_button_press(node: u8, uid: NodeUid) -> Result<WireFrame, CodecErr
     )?;
     WireFrame::new(h.encode(), uid.as_bytes()).map_err(Into::into)
 }
-pub fn decode_button_press(id: ExtendedId, payload: &[u8]) -> Result<(u8, NodeUid), CodecError> {
+pub fn decode_button_press(
+    id: ExtendedId,
+    payload: &[u8],
+) -> Result<(Option<u8>, NodeUid), CodecError> {
+    if let Ok(header) = CommissioningHeader::decode(id) {
+        if header.opcode != commissioning_opcode::UNASSIGNED_BUTTON {
+            return Err(CodecError::UnknownOpcode(header.opcode));
+        }
+        require_priority(header.priority, 6)?;
+        require_protocol_requester(header.requester)?;
+        require_len(payload, 12)?;
+        let uid = read_uid(payload, 0);
+        require_token(header.token, commissioning_token(uid, 0))?;
+        return Ok((None, uid));
+    }
     let h = require_node_message(
         id,
         payload,
@@ -1413,7 +1515,7 @@ pub fn decode_button_press(id: ExtendedId, payload: &[u8]) -> Result<(u8, NodeUi
         5,
         12,
     )?;
-    Ok((h.node, read_uid(payload, 0)))
+    Ok((Some(h.node), read_uid(payload, 0)))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1647,8 +1749,8 @@ pub fn encode_commissioning(
             payload[13] = info.state as u8;
             payload[14] = info.protocol_major;
             payload[15] = info.protocol_minor;
-            encode_node_info_payload(info.node_info, &mut payload[16..48])?;
-            payload[48..56].copy_from_slice(&nonce.to_le_bytes());
+            encode_node_info_payload(info.node_info, &mut payload[16..56])?;
+            payload[56..64].copy_from_slice(&nonce.to_le_bytes());
             (
                 commissioning_opcode::DISCOVERY_RESPONSE,
                 commissioning_token(info.uid, nonce),
@@ -1725,6 +1827,27 @@ pub fn answer_discovery(
     uid: [u8; 12],
     node_info: NodeInfo,
 ) -> Option<WireFrame> {
+    let route = NodeId::new(node_info.node).ok()?;
+    answer_discovery_at(
+        id,
+        payload,
+        uid,
+        node_info,
+        Some(route),
+        CommissioningState::Commissioned,
+    )
+}
+
+/// Answer UID discovery during allocation, normal service and conflict recovery.
+pub fn answer_discovery_at(
+    id: ExtendedId,
+    payload: &[u8],
+    uid: [u8; 12],
+    mut node_info: NodeInfo,
+    route: Option<NodeId>,
+    state: CommissioningState,
+) -> Option<WireFrame> {
+    node_info.node = route.map_or(BROADCAST_NODE, NodeId::get);
     // Filter before decoding: every operational frame reaches this receiver too.
     let header = CommissioningHeader::decode(id).ok()?;
     if header.opcode != commissioning_opcode::DISCOVER || header.priority != 6 || header.token != 0
@@ -1738,8 +1861,8 @@ pub fn answer_discovery(
             nonce,
             info: DiscoveryInfo {
                 uid: NodeUid::from_bytes(uid),
-                node_id: Some(NodeId::new(node_info.node).ok()?),
-                state: CommissioningState::Commissioned,
+                node_id: route,
+                state,
                 protocol_major: PROTOCOL_MAJOR,
                 protocol_minor: PROTOCOL_MINOR,
                 node_info,
@@ -1747,6 +1870,38 @@ pub fn answer_discovery(
         },
     )
     .ok()
+}
+
+fn decode_discovery_response(
+    token: u16,
+    payload: &[u8],
+) -> Result<CommissioningMessage, CodecError> {
+    require_len(payload, 64)?;
+    if payload[14] != PROTOCOL_MAJOR {
+        return Err(PayloadError::InvalidValue {
+            offset: 14,
+            value: payload[14],
+        }
+        .into());
+    }
+    let uid = read_uid(payload, 0);
+    let node_id = decode_node(payload[12])?;
+    let nonce = read_u64(payload, 56);
+    require_token(token, commissioning_token(uid, nonce))?;
+    Ok(CommissioningMessage::DiscoveryResponse {
+        nonce,
+        info: DiscoveryInfo {
+            uid,
+            node_id,
+            state: decode_commissioning_state(payload[13], 13)?,
+            protocol_major: payload[14],
+            protocol_minor: payload[15],
+            node_info: decode_node_info_payload(
+                node_id.map_or(BROADCAST_NODE, NodeId::get),
+                &payload[16..56],
+            )?,
+        },
+    })
 }
 
 pub fn decode_commissioning(
@@ -1783,26 +1938,7 @@ pub fn decode_commissioning(
             }
         }
         commissioning_opcode::DISCOVERY_RESPONSE => {
-            require_len(payload, 64)?;
-            require_zero_range(payload, 56, 64)?;
-            let uid = read_uid(payload, 0);
-            let node_id = decode_node(payload[12])?;
-            let nonce = read_u64(payload, 48);
-            require_token(header.token, commissioning_token(uid, nonce))?;
-            CommissioningMessage::DiscoveryResponse {
-                nonce,
-                info: DiscoveryInfo {
-                    uid,
-                    node_id,
-                    state: decode_commissioning_state(payload[13], 13)?,
-                    protocol_major: payload[14],
-                    protocol_minor: payload[15],
-                    node_info: decode_node_info_payload(
-                        node_id.map_or(BROADCAST_NODE, NodeId::get),
-                        &payload[16..48],
-                    )?,
-                },
-            }
+            decode_discovery_response(header.token, payload)?
         }
         commissioning_opcode::IDENTIFY => {
             require_len(payload, 24)?;
@@ -2606,13 +2742,22 @@ mod tests {
                 minor: 7,
                 patch: 0,
             },
+            firmware_build: Some(BuildStamp {
+                commit: CommitHash([0x1, 2, 0xfe, 4]),
+                dirty: true,
+            }),
+            bootloader_build: Some(BuildStamp {
+                commit: CommitHash([0x0a, 6, 7, 8]),
+                dirty: false,
+            }),
+            hardware_design: Some(CommitHash([0xab, 0xcd, 0, 2])),
             partition_layout: 1,
         }
     }
 
     #[test]
     fn protocol_major_is_a_clean_gen2_break() {
-        assert_eq!(PROTOCOL_MAJOR, 1);
+        assert_eq!(PROTOCOL_MAJOR, 2);
         assert_eq!(PROTOCOL_MINOR, 0);
         assert!(!MESSAGE_DEFINITIONS.iter().any(
             |definition| definition.name.contains("PORT") || definition.name.contains("BOARD")
@@ -2681,8 +2826,14 @@ mod tests {
         let frame = encode_button_press(17, uid).unwrap();
         assert_eq!(
             decode_button_press(frame.id(), frame.payload()),
-            Ok((17, uid))
+            Ok((Some(17), uid))
         );
+        let unassigned = encode_button_press(BROADCAST_NODE, uid).unwrap();
+        assert_eq!(
+            decode_button_press(unassigned.id(), unassigned.payload()),
+            Ok((None, uid))
+        );
+        assert!(decode_button_press(unassigned.id(), &[7; 12]).is_err());
         assert!(decode_button_press(frame.id(), &[0; 8]).is_err());
         let other = encode_binding(BindingInfo {
             node: 17,
@@ -2710,6 +2861,18 @@ mod tests {
         let info = node_info(7);
         let frame = encode_node_info(info).unwrap();
         assert_eq!(decode_node_info(frame.id(), frame.payload()), Ok(info));
+
+        let mut malformed: [u8; 48] = frame.payload().try_into().unwrap();
+        malformed[3] &= !(1 << 2); // A dirty flag needs a present commit.
+        assert!(decode_node_info(frame.id(), &malformed).is_err());
+        malformed[3] &= !(1 << 3); // Absent hashes must have zero payload.
+        assert!(decode_node_info(frame.id(), &malformed).is_err());
+        malformed[28..32].fill(0);
+        let no_app_hash = NodeInfo {
+            firmware_build: None,
+            ..info
+        };
+        assert_eq!(decode_node_info(frame.id(), &malformed), Ok(no_app_hash));
     }
 
     #[test]

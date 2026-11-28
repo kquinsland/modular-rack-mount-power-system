@@ -2,6 +2,30 @@
 //! CAN-FD requests carry version, operation, little-endian request ID, then six
 //! reserved zero bytes. Replies echo the first ten bytes, followed by result,
 //! `PD_ENABLE` output latch, and four operation-specific bytes.
+use crate::{ExtendedId, Header, MessageClass, NODE_TARGET};
+use pdcan_types::{NodeId, RequesterId};
+
+/// Deployed diagnostics use an operational route; standard IDs below are for isolated fixtures.
+pub fn addressed_id(node: NodeId, requester: RequesterId, reply: bool) -> ExtendedId {
+    Header::new(
+        6,
+        MessageClass::Debug,
+        node.get(),
+        NODE_TARGET,
+        requester,
+        u8::from(reply),
+    )
+    .expect("validated diagnostic route")
+    .encode()
+}
+
+pub fn addressed_request(id: ExtendedId, local_node: NodeId) -> Option<RequesterId> {
+    let header = Header::decode(id).ok()?;
+    (header.requester != RequesterId::PROTOCOL
+        && id == addressed_id(local_node, header.requester, false))
+    .then_some(header.requester)
+}
+
 pub const REQUEST_ID: u16 = 0x675;
 pub const RESPONSE_ID: u16 = 0x676;
 /// Isolated bench channel for the aggregate monitor on the single backplane.

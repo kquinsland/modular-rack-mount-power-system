@@ -1,14 +1,21 @@
 [package]
 name = "pdcan-bootloader"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 build = "build.rs"
 
 [features]
+# SWD-only carrier fault fixtures. Never use these for provisioning.
+bench-swap-watchdog = ["carrier-warm-update", "dep:embedded-storage"]
+bench-revert-watchdog = ["carrier-warm-update", "dep:embedded-storage"]
 carrier-warm-update = ["dep:carrier-power-handoff", "embassy-stm32/unstable-pac"]
 
+[build-dependencies]
+pdcan-types.workspace = true
+
 [dependencies]
+embedded-storage = { version = "0.3", optional = true }
 carrier-power-handoff = { path = "../crates/carrier-power-handoff", optional = true }
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7"

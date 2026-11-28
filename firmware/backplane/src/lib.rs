@@ -5,7 +5,7 @@ pub mod fan_control;
 use pdcan_drivers::ina237::{AdcRange, Config as Ina237Config};
 use pdcan_types::{CapabilityFlags, NodeDescriptor, UpdateImpact};
 
-/// Provisional Rev A backplane bus address until UID commissioning is enabled.
+/// Isolated bring-up image address. A deployed backplane claims a block on CAN.
 pub const NODE: u8 = 2;
 
 pub const MCU: &str = "STM32C092GCU6";

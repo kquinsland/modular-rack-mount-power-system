@@ -1,0 +1,80 @@
+name: Release pdcan and firmware
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft release tag to finish (pdcan-vX.Y.Z)
+        required: true
+        type: string
+
+permissions: {}
+
+# Keep a draft repair and an automatic release from updating the same assets.
+concurrency:
+  group: pdcan-releases
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      tag: ${{ steps.release.outputs['firmware--tag_name'] }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  publish:
+    needs: release-please
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.release-please.outputs.tag != '' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.release-please.outputs.tag || inputs.tag }}
+    steps:
+      - name: Verify release is a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^pdcan-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+
+      - name: Check out exact release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        working-directory: firmware
+        run: rustup show
+
+      - name: Validate tagged source and deployment builds
+        working-directory: firmware
+        run: |
+          PDCAN_RELEASE_VERSION=$(<version.txt)
+          export PDCAN_RELEASE_VERSION
+          cargo xtask ci
+          ./scripts/package-release.sh "$RUNNER_TEMP/pdcan-assets" "$TAG"
+
+      - name: Attach verified files and publish draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$TAG" "$RUNNER_TEMP"/pdcan-assets/* --clobber
+          gh release edit "$TAG" --draft=false

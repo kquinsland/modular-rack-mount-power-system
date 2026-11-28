@@ -107,6 +107,50 @@ board identity, CAN, watchdog, and critical local peripheral checks pass. Host
 presence is not required. Failure before confirmation leaves Embassy Boot able
 to roll back. The bootloader can only be replaced or recovered over SWD.
 
+### Installed bootloader version
+
+Starting with bootloader 0.1.1, SWD provisioning writes a 32-byte identity
+record at `0x08000100`, in the same erase page as the reset vector. The
+application reads it through the flash driver and returns the installed
+version and Git source prefix in discovery and NodeInfo. `pdcan status NODE` displays
+`bootloader_version=unknown` for legacy loaders or an invalid record.
+Installing an application over CAN leaves the bootloader in place.
+
+Development and release builds in Git record the first eight hex digits of
+HEAD. Uncommitted changes to firmware build inputs, including untracked source
+files, append `.dirty` to the displayed version. Builds from a source archive
+without Git omit the prefix. The bundle SHA-256 identifies the exact image.
+To embed the fabrication design revision for a known board, supply
+`PDCAN_HARDWARE_DESIGN_COMMIT` when building the application (eight hex digits
+or a full Git object ID). With no explicit value the board reports the
+hardware revision code alone.
+
+The SWD-only `bench-swap-watchdog` and `bench-revert-watchdog` bootloader
+features deliberately leave the production identity blank. Each starts the
+STM32 independent watchdog after one committed Embassy Boot progress word
+(index 15 during swap or 125 during revert on Rev A) and waits for reset.
+The resumed copy skips that committed word. Restore and verify the normal
+carrier bootloader with `carrier-warm-update` after testing.
+
+### Retained backplane address hint
+
+A planned backplane activation may hand the next application its confirmed CAN
+block base. The last 16 bytes of STM32 SRAM hold two disjoint eight-byte
+mailboxes. The backplane hint starts at `0x200077f0`, and the carrier's MOD1
+power handoff starts at `0x200077f8`. Use the bootloader with this reservation
+when testing retention. Its initial stack pointer and the backplane application's
+stack pointer both start at `0x200077f0` and grow down. An older SWD loader's
+stack can cover the record during swap. The application checks the installed
+loader's vector-table stack pointer and ignores the hint on a layout mismatch.
+A prototype with the older loader still uses normal CAN enumeration; install
+the updated bootloader over SWD to enable the fast reclaim path.
+
+The backplane writes a tagged block number and its complement immediately before
+software reset. On startup it invalidates the hint as it consumes it. Power-on,
+watchdog, low-power and option-byte reset causes discard the hint. The allocator
+must still claim the proposed block on CAN. An empty backplane can use this path
+without a host or a carrier. A lost or damaged hint uses ordinary enumeration.
+
 ## Flash layout
 
 All boundaries are 2 KiB-page aligned:

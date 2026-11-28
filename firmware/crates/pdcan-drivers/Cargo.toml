@@ -18,3 +18,7 @@ futures-lite = "2.6"
 
 [lints]
 workspace = true
+
+[target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
+embassy-stm32 = { version = "0.6", default-features = false, features = ["stm32c092gc", "unstable-pac"] }
+embassy-time = "0.5"

@@ -477,3 +477,101 @@ Run `mise exec -- uv run scripts/check_can_goodput.py node can0 --node 1`
 (carrier) or `--node 2` (backplane). It measures sequential, correlated firmware
 status requests on one socket and reports host-observed latency and completed
 requests per second. It does not activate a port or write flash.
+
+## Rev A protocol 2 commissioning
+
+These runners target the bench backplane `510028000e50425551333020` and carrier
+`520002000e50425551333020`. The only hardware needed is the mated pair, RD6006,
+CAN FD adapter and J-Link. A DS18B20 enables the external sensor identity and
+temperature-alias check. If it is disconnected, run `cold --skip-ds18b20`;
+the capture records that check as skipped. Leave the electronic load disconnected from
+MOD1. Fans may stay attached. The scope, KM003C and BW600 readings are optional.
+
+Build the kit and rehearse on virtual CAN with the physical bench off.
+
+```sh
+mise exec -- uv run scripts/prepare_commissioning.py
+mise exec -- uv run scripts/tests/rehearse_commissioning.py
+mise exec -- uv run scripts/check_reva_commissioning.py preflight
+```
+
+The preparation step builds both bootloaders, application images, and matching
+host CLI. It checks the loader identity and flash ranges and records hashes in
+`firmware/target/commissioning-kits/current/kit.json`. The backplane starts
+with a distinct bench version built from the same source so a completed update
+can be distinguished from a rollback to the original image. The carrier uses
+the opt-in warm bootloader previously fitted to this bench article. The virtual
+rehearsal uses the real CLI, simulated boards and synthetic claim/button frames
+in a private network namespace.
+
+For physical runs, connect RD6006 to the backplane at 24.00 V, output off, OVP
+above 24 V and at most 26 V. Use the RD6006 as the sole board supply. Connect
+the terminated FD bus at 500 kbit/s arbitration and 2 Mbit/s data. Keep other
+CAN command tools idle during the claim capture. The runner sets a 750 mA
+limit and 1 A OCP while powered, verifies output off at exit and restores
+the previous current settings. Each phase writes evidence and a private
+deployment YAML under `BENCH_CAPTURE_DIR`.
+
+| Phase | Operator action and evidence |
+| --- | --- |
+| `flash-backplane` | Seat the target-powered J-Link on the backplane with the adapter's 3.3 V feed disconnected. Reads the STM32 UID and boot state before writing and verifying the combined bootloader/application image. |
+| `flash-carrier` | With supply output off, move the probe to the carrier. The same UID and state checks protect the other board. Both bootstrap images cover only bootloader and ACTIVE flash addresses. |
+| `cold` | Remove the J-Link. At the listening prompt, briefly bridge carrier TP29 to board GND and release. The runner checks the unassigned UID, DS18B20 identity, aliases, loss of the temporary address across a real power cycle, and newly assigned route. It briefly commands FAN1/FAN2 to 95%/100% and releases the override. |
+| `probes` | Use the backplane alone or with the carrier attached. Connect two externally powered DS18B20s in parallel on J12. On the normal release, save both ROMs, assign a distinct alias to each and read three live samples per alias. Repeat after a power cycle to verify both probes are rediscovered and retain their aliases. |
+| `warm` | Leave the probe off and wiring unchanged. The runner commissions the unloaded pair, stages the normal distribution on the backplane, activates it and checks the installed version, address claim, carrier UID and advancing carrier uptime. A successful run leaves the normal application installed. To repeat, flash the backplane baseline again. |
+
+Run one phase per invocation, for example
+`mise exec -- uv run scripts/check_reva_commissioning.py flash-backplane`.
+Each command must finish before moving the probe. A failed activation may
+already have rebooted the backplane; inspect the capture and live firmware
+status before retrying.
+
+Cold evidence requires the backplane's recall and two distinct proposals
+followed by ownership. Warm evidence requires two proposals, ownership of
+the same block and no cold recall in the observed window. A single pair can
+exercise this path at the default block. Physical proof that an empty
+backplane retains a *non-default* block beside a live neighboring backplane
+belongs to the multi-backplane test.
+
+### Rev A carrier OTA, unassigned emergency and bootloader watchdog
+
+Run from the repository root. Preparation uses the previously qualified Rev A
+commissioning kit and builds two bench-only carrier applications and two
+fault-injecting bootloaders. Each kit pins its recovery images by checksum.
+The artifact checks and runner evidence tests can run with the bench unplugged.
+
+```sh
+mise exec -- python3 scripts/prepare_carrier_qualification.py
+mise exec -- uv run scripts/check_carrier_qualification.py verify-kit
+mise exec -- uv run --script scripts/tests/test_carrier_qualification.py
+```
+
+Use the isolated Rev A pair with the RD6006 as sole board supply, output off
+at 24 V, and the normal 500 kbit/s / 2 Mbit/s CAN FD link. Start on the normal
+images, with carrier output policy disabled and both emergency latches clear.
+Leave other hosts and bench scripts idle. No TP29 press or DS18B20 is required.
+
+| Runner mode | Equipment and pass criteria |
+| --- | --- |
+| `ota` | Unloaded, CAN and RD6006. Stage via the carrier alias, clear the lease, assign another address, verify the old address is silent and activation of the expired stage is refused. Re-stage, activate, find the same UID unassigned on the distinct version and restore the normal distribution over CAN. |
+| `unassigned-emergency` | Add the scope and BW600. Check 20 V and 150 mA on both sides of clearing the lease, broadcast emergency, capture both rails falling and verify both board latches. Reassign the carrier, verify an enable is refused, unload, acknowledge both nodes, and check the original settings. |
+| `emergency-telemetry` | With the BW600 and 20 V trigger, verify sustained load across lease loss, current after broadcast, both latches, enable refusal and restored settings. Run `unassigned-emergency` for TP20 and VBUS waveforms. |
+| `watchdog-swap` | Add target-powered J-Link on the **carrier** with its 3.3 V feed disconnected. Verify forward journal checkpoint 16 and a fresh hardware watchdog reset, then the confirmed trial, fault-off behavior and explicit load recovery. Restore the normal loader and release. |
+| `watchdog-revert` | Same wiring. A deliberately non-confirming trial starts rollback. Witness reverse-copy checkpoint 126 and a second, fresh watchdog reset during rollback. Verify return to the normal application and restore the normal loader. |
+
+For the three waveform captures, use 10× probes with CH1 at carrier TP20, CH2 at
+MOD1 USB-C VBUS and both ground clips at board GND. Connect the 20 V trigger
+and BW600 in CC mode with the load off. The KM003C can remain inline.
+Start each mode separately, for example
+`mise exec -- uv run scripts/check_carrier_qualification.py ota`.
+Events, SWD samples and scope waveforms go under `BENCH_CAPTURE_DIR`.
+A completed loaded run restores the load setpoint and leaves both outputs off.
+
+If a watchdog run fails with an incomplete recovery, disconnect the USB load
+before re-energizing. The saved policy may still enable the port at cold boot.
+With the target-powered carrier probe seated, use the **same kit** listed in
+the failed capture and run
+`mise exec -- uv run scripts/check_carrier_qualification.py restore --kit PATH`.
+This disables the saved carrier policy, checks the SWD UID and boot journal,
+and verifies the restored images. An emergency latch left by a failed test
+requires a separate acknowledgement after inspecting the cause.

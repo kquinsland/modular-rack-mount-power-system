@@ -1,52 +1,87 @@
-# Node Commissioning and Carrier Binding
+# Node commissioning and carrier placement
 
-The stable Rev A bench images currently use fixed node IDs 1 (carrier) and
-2 (backplane). They support UID discovery. Carrier 0.1.19 also announces its
-UID when SW1 is pressed; run `pdcan listen-button` to receive that event.
-UID-based address assignment, conflict handling, and persistent slot binding
-described below are protocol designs and simulator behaviors. The flashed
-bench images do not yet implement them.
-
-Every STM32 supplies an immutable 96-bit UID. A commissioned node additionally
-stores one mutable Node ID from 1 through 254. Node 0 is reserved for broadcast;
-255 is invalid.
-
-## Discovery
-
-`pdcan scan` broadcasts a nonce. Every node replies directly with its UID,
-optional Node ID, commissioning state, protocol version, role, carrier profile,
-hardware revision, capabilities, update impact, firmware version, bootloader
-version, and partition-layout version. Discovery works before commissioning.
+Each STM32 has an immutable 96-bit UID. The normal firmware uses volatile CAN
+addresses. A board reports its UID even while it is waiting for an address or
+has encountered a claim conflict. Discover it or listen for a carrier's button
+event with the host CLI.
 
 ```sh
 pdcan scan --interface can0
-pdcan identify 00112233445566778899aabb --seconds 10
+pdcan listen-button
+```
+
+## Hostless allocation
+
+| Address | Use |
+| --- | --- |
+| 0 | Broadcast |
+| 1–31, 128–254 | Individually claimed nodes, including bench carriers |
+| 32–127 | Twelve aligned blocks of eight for backplanes |
+| 255 | Reserved |
+
+Within a block, offset zero addresses the backplane, offsets one through six
+address physical carrier slots, and offset seven is reserved. For example, a
+backplane that owns 32 can assign 35 to slot 3. Independent devices such as a
+future display can use a single address without owning a block.
+
+A backplane listens for incumbent claims and sends two proposals with separate
+nonces and UID-dependent delays. It then waits for objections and announces
+ownership. The operational address becomes usable after successful transmission
+of that announcement. Failed transmissions use new arbitration tokens and
+back off. An established owner defends its block against a new claimant.
+Contenders of equal standing compare full UIDs, with the lower UID winning.
+The losing node tries another available block. Joined racks retain autonomous
+operation without a host. Changing physical topology during a firmware update
+is unsupported.
+
+Before a planned firmware activation the backplane retains a hint of its
+confirmed base in SRAM. The installed bootloader must reserve that SRAM space.
+For existing prototypes, upgrading the application over CAN enables enumeration;
+flashing the current backplane bootloader over SWD also enables the retained
+hint. On a matching reset an empty backplane can reclaim
+that base without any carrier response. If the hint is absent the backplane
+can recall live assignments using its UID. A carrier can defend its parent's
+block while the parent is absent. An inconsistent live binding or a competing
+owner for a block with witnessed live children requires local recovery. A
+stale SRAM hint alone can fall back to another block. Commissioning does not
+change a carrier's power policy or backplane fan settings.
+
+## Carriers and placement
+
+Rev A has no electrical slot-select contact. Assign its carrier a free
+individual address after startup, then survey slots using the board buttons.
+The button identifies the carrier by UID even before it receives an address.
+The UID and aliases in a deployment survive carrier resets. The temporary
+address clears on carrier reset.
+
+```sh
 pdcan assign 00112233445566778899aabb 17
+pdcan topology build
+```
+
+The slot-capable design electrically selects one carrier at a time and
+correlates its CAN response with a challenge from that specific backplane.
+A carrier confirms its UID, parent, one-based slot and address. An independent
+carrier reset clears its assignment so the parent can commission it again.
+The selector wiring requires physical verification on the revised hardware.
+
+## Diagnosis and recovery
+
+`pdcan doctor --live` can correlate UID discovery with allocation faults even
+when normal addressed traffic is suspended. A fault reports the disputed
+address, discovery nonce, and a reason such as an occupied individual address,
+an exhausted allocation pool, or inconsistent slot evidence. On slot-capable
+hardware each disputed slot also reports its address and whether two carriers
+answered, the selected carrier failed to confirm, or several survey attempts
+collided. A slot with no reply is an ordinary survey result. After correcting
+the cause, restart enumeration of one backplane or discard a carrier's
+temporary assignment by addressing its UID.
+
+```sh
 pdcan clear-node 00112233445566778899aabb
 ```
 
-Assignments and clears are addressed by immutable UID and carry a request ID.
-Nodes periodically claim their configured address. If two distinct UIDs claim
-the same Node ID, each enters `AddressConflict`, suppresses ordinary operational
-traffic, remains safe, and continues commissioning traffic so the conflict can
-be corrected.
-
-## Optional carrier binding
-
-Rev A has no electrical slot ID. Moving a carrier on the same bus can leave
-both UIDs and the complete discovery list unchanged. Any recorded slot is
-the operator's last declaration. A button press confirms the identity of
-the carrier being handled; the operator supplies the backplane and physical
-slot. A reboot or temporary absence alone gives no evidence of a move.
-
-A carrier may persist `{backplane_uid, slot_index}` as descriptive metadata:
-
-```sh
-pdcan bind 17 aabbccddeeff001122334455 0
-pdcan clear-binding 17
-```
-
-Slot indexes are zero-based. The backplane UID remains stable when its Node ID
-changes. Binding does not route messages, grant authority to the backplane, or
-prove physical placement. Host software may resolve a human-facing
-`backplane.slot` alias to the carrier's current Node ID after discovery.
+The commissioning indicator has slow pulses while listening, double pulses
+during a claim, short regular pulses during survey, a heartbeat while operating,
+triple pulses during retry, and a long–short–long fault signal. Rev A disables
+the LED output because of its known LED1 assembly issue.

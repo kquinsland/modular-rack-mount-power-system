@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 pub struct Receiver<F> {
     flash: F,
-    node: pdcan_types::NodeId,
+    node: Option<pdcan_types::NodeId>,
     impact: pdcan_types::UpdateImpact,
     version: FirmwareVersion,
     control: UpdateController,
@@ -37,12 +37,22 @@ impl<F: NorFlash> Receiver<F> {
         assert!(F::READ_SIZE == 1 && FIRMWARE_CHUNK_BYTES.is_multiple_of(F::WRITE_SIZE));
         Self {
             flash,
-            node,
+            node: Some(node),
             impact,
             version,
             control: UpdateController::new(target, impact),
             last_error: UpdateError::None,
             staging_allowed,
+        }
+    }
+
+    /// A lease change invalidates all unstaged/staged transfer metadata in RAM.
+    /// Flash contents, bootloader markers and safety policy are untouched.
+    pub fn set_node(&mut self, node: Option<pdcan_types::NodeId>) {
+        if self.node != node {
+            self.control.reset_session();
+            self.last_error = UpdateError::None;
+            self.node = node;
         }
     }
 
@@ -57,7 +67,7 @@ impl<F: NorFlash> Receiver<F> {
         mark_updated: impl FnOnce() -> Result<(), UpdateError>,
     ) -> Option<WireFrame> {
         let (node, requester, request) = decode_firmware_request(id, payload).ok()?;
-        if node != self.node {
+        if Some(node) != self.node {
             return None;
         }
         let state = self.control.state();
@@ -337,6 +347,47 @@ mod tests {
             .respond(frame.id(), frame.payload(), || unreachable!())
             .unwrap();
         decode_firmware_ack(reply.id(), reply.payload()).unwrap()
+    }
+    #[test]
+    fn changing_lease_invalidates_stage_and_silences_the_old_address() {
+        let mut rx = receiver(true);
+        let old = NodeId::new(2).unwrap();
+        let new = NodeId::new(3).unwrap();
+        let image = [7; 8];
+        let ack = begin(&mut rx, &image);
+        rx.chunk(ack.session, 0, &image).unwrap();
+        rx.verify(ack.session).unwrap();
+        rx.set_node(Some(old));
+        assert_eq!(rx.control.state(), UpdateState::Staged);
+        let query = |id| {
+            encode_firmware_request(
+                id,
+                RequesterId::PDCAN_DEFAULT,
+                FirmwareRequest::Status {
+                    request_id: RequestId(9),
+                },
+            )
+            .unwrap()
+        };
+        let frame = query(old);
+        rx.set_node(None);
+        assert!(
+            rx.respond(frame.id(), frame.payload(), || unreachable!())
+                .is_none()
+        );
+        rx.set_node(Some(new));
+        assert!(
+            rx.respond(frame.id(), frame.payload(), || unreachable!())
+                .is_none()
+        );
+        let frame = query(new);
+        let reply = rx
+            .respond(frame.id(), frame.payload(), || unreachable!())
+            .unwrap();
+        let s = pdcan_protocol::decode_firmware_status(reply.id(), reply.payload()).unwrap();
+        assert_eq!(s.state, UpdateState::Idle);
+        assert_eq!(s.staged, None);
+        assert_eq!(s.node, new.get());
     }
     #[test]
     fn page_crossing_retry_and_odd_length_readback() {
