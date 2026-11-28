@@ -20,3 +20,6 @@ __bootloader_dfu_end = ORIGIN(DFU) + LENGTH(DFU) - __flash_bank_base;
 
 /* Two reset-retained words outside both stacks, .data and .bss. */
 __carrier_update_cookie = ORIGIN(RAM) + LENGTH(RAM);
+
+/* Keep the settings driver within the application-owned CONFIG partition. */
+ASSERT(ORIGIN(CONFIG) == 0x0803E000 && LENGTH(CONFIG) == 8192, "settings flash geometry mismatch");

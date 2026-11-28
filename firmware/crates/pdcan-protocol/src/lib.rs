@@ -49,6 +49,7 @@ pub mod management_opcode {
     pub const HEARTBEAT: u8 = 0;
     pub const NODE_INFO: u8 = 1;
     pub const BINDING: u8 = 2;
+    pub const BUTTON_PRESS: u8 = 3;
 }
 
 pub mod firmware_opcode {
@@ -423,6 +424,17 @@ pub const MESSAGE_DEFINITIONS: &[MessageDefinition] = &[
         5,
         TargetKind::Node,
         16,
+        false,
+        false,
+        MessageSender::Node,
+    ),
+    message(
+        "BUTTON_PRESS",
+        MessageClass::Management,
+        management_opcode::BUTTON_PRESS,
+        5,
+        TargetKind::Node,
+        12,
         false,
         false,
         MessageSender::Node,
@@ -1380,6 +1392,30 @@ pub fn decode_heartbeat(id: ExtendedId, payload: &[u8]) -> Result<Heartbeat, Cod
     })
 }
 
+/// Unsolicited physical identification. One message per debounced press.
+pub fn encode_button_press(node: u8, uid: NodeUid) -> Result<WireFrame, CodecError> {
+    require_operational_node(node)?;
+    let h = protocol_header(
+        5,
+        MessageClass::Management,
+        node,
+        NODE_TARGET,
+        management_opcode::BUTTON_PRESS,
+    )?;
+    WireFrame::new(h.encode(), uid.as_bytes()).map_err(Into::into)
+}
+pub fn decode_button_press(id: ExtendedId, payload: &[u8]) -> Result<(u8, NodeUid), CodecError> {
+    let h = require_node_message(
+        id,
+        payload,
+        MessageClass::Management,
+        management_opcode::BUTTON_PRESS,
+        5,
+        12,
+    )?;
+    Ok((h.node, read_uid(payload, 0)))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BindingInfo {
     pub node: u8,
@@ -1679,6 +1715,38 @@ pub fn encode_commissioning(
     };
     let header = CommissioningHeader::new(6, token, requester, opcode)?;
     WireFrame::new(header.encode(), &payload[..len]).map_err(Into::into)
+}
+
+/// Respond to a canonical broadcast scan for a board with a fixed operational address.
+/// Older Rev A bootloaders expose no version service; callers report that field as zero.
+pub fn answer_discovery(
+    id: ExtendedId,
+    payload: &[u8],
+    uid: [u8; 12],
+    node_info: NodeInfo,
+) -> Option<WireFrame> {
+    // Filter before decoding: every operational frame reaches this receiver too.
+    let header = CommissioningHeader::decode(id).ok()?;
+    if header.opcode != commissioning_opcode::DISCOVER || header.priority != 6 || header.token != 0
+    {
+        return None;
+    }
+    let nonce = u64::from_le_bytes(payload.try_into().ok()?);
+    encode_commissioning(
+        header.requester,
+        CommissioningMessage::DiscoveryResponse {
+            nonce,
+            info: DiscoveryInfo {
+                uid: NodeUid::from_bytes(uid),
+                node_id: Some(NodeId::new(node_info.node).ok()?),
+                state: CommissioningState::Commissioned,
+                protocol_major: PROTOCOL_MAJOR,
+                protocol_minor: PROTOCOL_MINOR,
+                node_info,
+            },
+        },
+    )
+    .ok()
 }
 
 pub fn decode_commissioning(
@@ -2484,6 +2552,37 @@ mod tests {
         .union(CapabilityFlags::INTERNAL_TEMPERATURE)
         .union(CapabilityFlags::USER_BUTTON);
 
+    #[test]
+    fn fixed_nodes_answer_scan_with_their_uid_and_the_request_nonce() {
+        let nonce = 0x71a2_aa88_0123_4567;
+        let requester = RequesterId::new(3).unwrap();
+        let scan =
+            encode_commissioning(requester, CommissioningMessage::Discover { nonce }).unwrap();
+        for node in [1, 2] {
+            let info = node_info(node);
+            let uid = [node; 12];
+            let reply = answer_discovery(scan.id(), scan.payload(), uid, info).unwrap();
+            let (header, message) = decode_commissioning(reply.id(), reply.payload()).unwrap();
+            assert_eq!(header.requester, requester);
+            assert_eq!(
+                message,
+                CommissioningMessage::DiscoveryResponse {
+                    nonce,
+                    info: DiscoveryInfo {
+                        uid: NodeUid::from_bytes(uid),
+                        node_id: Some(NodeId::new(node).unwrap()),
+                        state: CommissioningState::Commissioned,
+                        protocol_major: PROTOCOL_MAJOR,
+                        protocol_minor: PROTOCOL_MINOR,
+                        node_info: info,
+                    },
+                }
+            );
+            assert!(answer_discovery(scan.id(), &[], uid, info).is_none());
+            assert!(answer_discovery(reply.id(), reply.payload(), uid, info).is_none());
+        }
+    }
+
     fn node_info(node: u8) -> NodeInfo {
         NodeInfo {
             node,
@@ -2574,6 +2673,23 @@ mod tests {
                 Ok(request)
             );
         }
+    }
+
+    #[test]
+    fn button_event_reports_full_uid_and_rejects_other_frames() {
+        let uid = NodeUid::from_bytes([0x53; 12]);
+        let frame = encode_button_press(17, uid).unwrap();
+        assert_eq!(
+            decode_button_press(frame.id(), frame.payload()),
+            Ok((17, uid))
+        );
+        assert!(decode_button_press(frame.id(), &[0; 8]).is_err());
+        let other = encode_binding(BindingInfo {
+            node: 17,
+            binding: None,
+        })
+        .unwrap();
+        assert!(decode_button_press(other.id(), frame.payload()).is_err());
     }
 
     #[test]
@@ -2741,3 +2857,4 @@ mod tests {
         );
     }
 }
+pub mod diag_bus;

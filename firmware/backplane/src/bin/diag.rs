@@ -2,6 +2,8 @@
 #![no_main]
 #[path = "diag/sensor.rs"]
 mod sensor;
+#[path = "diag/tach.rs"]
+mod tach;
 
 use backplane_firmware::{
     CAN_DATA_BITRATE, CAN_NOMINAL_BITRATE, DESCRIPTOR, PARTITION_LAYOUT_VERSION,
@@ -21,10 +23,15 @@ use embassy_stm32::{
         frame::{FdFrame, Header},
     },
     flash::Flash,
-    gpio::{Level, Output, OutputOpenDrain, Speed},
+    gpio::{Input, Level, OutputOpenDrain, OutputType, Pull, Speed},
     i2c::{self, I2c},
     peripherals,
     rcc::HsiSysDiv,
+    time::Hertz,
+    timer::{
+        low_level::CountingMode,
+        simple_pwm::{PwmPin, SimplePwm},
+    },
     wdg::IndependentWatchdog,
 };
 use embassy_sync::blocking_mutex::{Mutex, raw::NoopRawMutex};
@@ -34,6 +41,8 @@ use pdcan_protocol::diag;
 use pdcan_protocol::{ExtendedId, TemperatureTelemetry, WireFrame, encode_temperature};
 use pdcan_types::{FirmwareVersion, ImageTarget, NodeId, UpdateError};
 
+#[cfg(feature = "persistent-settings")]
+use pdcan_drivers::settings::{self, Settings, Store};
 const NODE: u8 = 2;
 
 bind_interrupts!(struct Irqs {
@@ -55,8 +64,20 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let mut cfg = embassy_stm32::Config::default();
     cfg.rcc.hsi.as_mut().unwrap().sys_div = HsiSysDiv::DIV2;
     let p = embassy_stm32::init(cfg);
-    let fan1 = Output::new(p.PA2, Level::High, Speed::Low);
-    let fan2 = Output::new(p.PA0, Level::High, Speed::Low);
+    let mut fans = SimplePwm::new(
+        p.TIM2,
+        Some(PwmPin::new(p.PA0, OutputType::PushPull)),
+        None,
+        Some(PwmPin::new(p.PA2, OutputType::PushPull)),
+        None,
+        Hertz(50),
+        CountingMode::EdgeAlignedUp,
+    );
+    fans.ch3().set_duty_cycle_fully_on();
+    fans.ch1().set_duty_cycle_fully_on();
+    fans.ch3().enable();
+    fans.ch1().enable();
+    let mut duty_until = None;
     let mut watchdog = IndependentWatchdog::new(p.IWDG, 2_000_000);
     watchdog.unleash();
     let mut cfg = CanConfigurator::new(p.FDCAN1, p.PB0, p.PB1, Irqs);
@@ -81,6 +102,15 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             .into_blocking_regions()
             .bank1_region,
     ));
+    #[cfg(feature = "persistent-settings")]
+    let mut settings = Store::open(
+        embassy_embedded_hal::flash::partition::BlockingPartition::new(
+            &flash,
+            settings::OFFSET,
+            settings::SIZE,
+        ),
+        Settings::FANS,
+    );
     let parts = FirmwareUpdaterConfig::from_linkerfile_blocking(&flash, &flash);
     let mut aligned = AlignedBuffer([0; 8]);
     let mut boot = BlockingFirmwareState::new(parts.state, aligned.as_mut());
@@ -91,8 +121,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let mut i2c = I2c::new_blocking(p.I2C2, p.PA7, p.PA6, cfg);
     if matches!(state, Ok(State::Swap)) {
         let mut id = [0; 2];
-        let healthy = fan1.is_set_high()
-            && fan2.is_set_high()
+        let healthy = fans.ch3().is_enabled()
+            && fans.ch1().is_enabled()
             && DESCRIPTOR.validate().is_ok()
             && matches!(
                 bus.properties().bus_error_mode(),
@@ -102,6 +132,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 .blocking_write_read(pdcan_drivers::ina237::DEFAULT_ADDRESS, &[0x3e], &mut id)
                 .is_ok()
             && id == 0x5449u16.to_be_bytes();
+        #[cfg(feature = "persistent-settings")]
+        let healthy = healthy && settings.healthy();
         if !healthy || boot.mark_booted().is_err() || !matches!(boot.get_state(), Ok(State::Boot)) {
             cortex_m::peripheral::SCB::sys_reset()
         }
@@ -113,6 +145,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     );
     let mut ina_bus = BlockingAsync::new(&mut i2c);
     let mut ina_ready = false;
+    let mut bus_cache = pdcan_protocol::diag_bus::Replay::default();
     let target = ImageTarget {
         role: DESCRIPTOR.role,
         carrier_profile: DESCRIPTOR.carrier_profile,
@@ -122,14 +155,39 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let version = FirmwareVersion {
         major: 0,
         minor: 1,
-        patch: if cfg!(feature = "diag-loaded-update") {
-            3
+        patch: if cfg!(feature = "stable-bench") {
+            8
+        } else if cfg!(feature = "persistent-settings") {
+            7
+        } else if cfg!(feature = "diag-watchdog-fans") {
+            65004
+        } else if cfg!(feature = "diag-loaded-update") {
+            6
         } else if cfg!(feature = "diag-trial-image") {
             2
         } else {
             0
         },
     };
+    #[cfg(feature = "persistent-settings")]
+    let mut recent = settings::RecentCommands::default();
+    #[cfg(feature = "persistent-settings")]
+    let mut saved_duty = {
+        let cause = embassy_stm32::pac::RCC.csr2().read();
+        let Settings::Fans(saved) = settings.settings() else {
+            unreachable!()
+        };
+        if writable && !settings.inhibited() && !cause.iwdgrstf() && !cause.wwdgrstf() {
+            saved
+        } else {
+            [100; 2]
+        }
+    };
+    #[cfg(feature = "persistent-settings")]
+    {
+        fans.ch3().set_duty_cycle_percent(saved_duty[0]);
+        fans.ch1().set_duty_cycle_percent(saved_duty[1]);
+    }
     let mut rx = pdcan_update_receiver::Receiver::new(
         parts.dfu,
         writable,
@@ -141,8 +199,36 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let timer = cortex_m::Peripherals::take().unwrap().SYST;
     let dq = OutputOpenDrain::new(p.PA15, Level::High, Speed::Low);
     spawner.spawn(sensor::sample(sensor::Bus::new(dq, timer)).unwrap());
+    spawner
+        .spawn(tach::sample(Input::new(p.PB8, Pull::None), Input::new(p.PA8, Pull::None)).unwrap());
+    #[cfg(feature = "diag-watchdog-fans")]
+    let mut hang_at = None;
     loop {
+        #[cfg(feature = "diag-watchdog-fans")]
+        {
+            use embassy_stm32::pac::{RCC, TIM2};
+            if !matches!(state, Ok(State::Swap))
+                && !RCC.csr2().read().iwdgrstf()
+                && TIM2.ccr(2).read() == 0
+                && TIM2.ccr(0).read() == 0
+            {
+                let now = embassy_time::Instant::now();
+                if now >= *hang_at.get_or_insert_with(|| now + Duration::from_secs(18)) {
+                    // Bench-only: leave both timer outputs and the real IWDG alone.
+                    core::future::pending::<()>().await;
+                }
+            } else {
+                hang_at = None;
+            }
+        }
         watchdog.pet();
+        if duty_until.is_some_and(|end| embassy_time::Instant::now() >= end) {
+            #[cfg(not(feature = "persistent-settings"))]
+            let saved_duty = [100; 2];
+            fans.ch3().set_duty_cycle_percent(saved_duty[0]);
+            fans.ch1().set_duty_cycle_percent(saved_duty[1]);
+            duty_until = None;
+        }
         if let Some(reading) = sensor::SAMPLE.try_take() {
             let f = encode_temperature(TemperatureTelemetry {
                 node: NODE,
@@ -160,37 +246,136 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         }
         if *f.id() == embedded_can::Id::Standard(request_id) {
             let data = f.data();
+            #[cfg(feature = "persistent-settings")]
+            if let Some(data) = settings.readback(data) {
+                let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
+                let frame =
+                    FdFrame::new(Header::new_fd(id.into(), 48, false, true), &data).unwrap();
+                let _ = embassy_time::with_timeout(Duration::from_millis(50), bus.write_fd(&frame))
+                    .await;
+                continue;
+            }
+            #[cfg(feature = "persistent-settings")]
+            if data.get(1).is_none_or(|op| {
+                !matches!(
+                    *op,
+                    diag::INA_SAMPLE | diag::FAN_TACH_SAMPLE | diag::FAN_DUTY
+                )
+            }) {
+                continue;
+            }
+
+            #[cfg(feature = "diag-watchdog-fans")]
+            if data.len() == 16 && data[..2] == [diag::VERSION, 240] && data[10..] == [0; 6] {
+                use embassy_stm32::pac::{RCC, TIM2};
+                let mut reply = [0; 32];
+                reply[..10].copy_from_slice(&data[..10]);
+                reply[10] = u8::from(RCC.csr2().read().iwdgrstf());
+                reply[12..20]
+                    .copy_from_slice(&embassy_time::Instant::now().as_micros().to_le_bytes());
+                for (bytes, count) in reply[20..].chunks_exact_mut(4).zip([
+                    TIM2.ccr(2).read(),
+                    TIM2.ccr(0).read(),
+                    fans.ch1().max_duty_cycle(),
+                ]) {
+                    bytes.copy_from_slice(&count.to_le_bytes());
+                }
+                let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
+                let frame =
+                    FdFrame::new(Header::new_fd(id.into(), 32, false, true), &reply).unwrap();
+                let _ = with_timeout(Duration::from_millis(20), bus.write_fd(&frame)).await;
+                continue;
+            }
+            if let Ok(request) = <&pdcan_protocol::diag_bus::Frame>::try_from(data)
+                && request[0] == diag::VERSION
+                && request[10] == NODE
+                && (pdcan_protocol::diag_bus::PROBE..=pdcan_protocol::diag_bus::UPDATE)
+                    .contains(&request[1])
+            {
+                let response = pdcan_drivers::diag_bus::handle(
+                    &mut ina_bus,
+                    None,
+                    true,
+                    &mut bus_cache,
+                    request,
+                )
+                .await;
+                let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
+                let frame =
+                    FdFrame::new(Header::new_fd(id.into(), 64, false, true), &response).unwrap();
+                let _ = with_timeout(Duration::from_millis(20), bus.write_fd(&frame)).await;
+                continue;
+            }
+            if data.len() == 16 && data[..2] == [diag::VERSION, diag::FAN_DUTY] {
+                let mut reply = [0; 16];
+                reply[..10].copy_from_slice(&data[..10]);
+                #[cfg(feature = "persistent-settings")]
+                let permitted = !settings.inhibited() && writable;
+                #[cfg(not(feature = "persistent-settings"))]
+                let permitted = true;
+                if permitted && data[10] <= 100 && data[11] <= 100 && data[12..] == [0; 4] {
+                    fans.ch3().set_duty_cycle_percent(data[10]);
+                    fans.ch1().set_duty_cycle_percent(data[11]);
+                    duty_until = Some(embassy_time::Instant::now() + Duration::from_secs(30));
+                    reply[12..14].copy_from_slice(&data[10..12]);
+                } else {
+                    reply[10] = 1;
+                }
+                let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
+                let frame =
+                    FdFrame::new(Header::new_fd(id.into(), 16, false, true), &reply).unwrap();
+                let _ = with_timeout(Duration::from_millis(20), bus.write_fd(&frame)).await;
+                continue;
+            }
             if data.len() != 16
-                || data[..2] != [diag::VERSION, diag::INA_SAMPLE]
+                || data[0] != diag::VERSION
+                || !matches!(data[1], diag::INA_SAMPLE | diag::FAN_TACH_SAMPLE)
                 || data[10..] != [0; 6]
             {
                 continue;
             }
             let mut reply = [0u8; 48];
             reply[..10].copy_from_slice(&data[..10]);
-            let measurement = async {
-                if !ina_ready {
-                    ina.configure(&mut ina_bus).await?;
-                    Timer::after_millis(100).await;
-                }
-                ina.read_measurement(&mut ina_bus).await
-            }
-            .await;
-            ina_ready = measurement.is_ok();
-            if let Ok(m) = measurement {
-                let values = [
-                    m.bus_voltage_mv as i32,
-                    m.shunt_voltage_uv,
-                    m.current_ma,
-                    m.power_mw as i32,
-                    i32::from(m.die_temperature_centi_c),
-                    i32::from(m.diagnostic_flags),
-                ];
-                for (field, value) in reply[12..].chunks_exact_mut(4).zip(values) {
-                    field.copy_from_slice(&value.to_le_bytes());
+            if data[1] == diag::FAN_TACH_SAMPLE {
+                if let Some(window) = tach::latest() {
+                    let fields = [
+                        u32::from(window.sequence),
+                        window.elapsed_us,
+                        window.edges[0],
+                        window.edges[1],
+                        window.max_gap_us,
+                    ];
+                    for (dst, value) in reply[12..].chunks_exact_mut(4).zip(fields) {
+                        dst.copy_from_slice(&value.to_le_bytes());
+                    }
+                } else {
+                    reply[10] = 1; // First counting window has not finished.
                 }
             } else {
-                reply[10] = 2;
+                let measurement = async {
+                    if !ina_ready {
+                        ina.configure(&mut ina_bus).await?;
+                        Timer::after_millis(100).await;
+                    }
+                    ina.read_measurement(&mut ina_bus).await
+                }
+                .await;
+                ina_ready = measurement.is_ok();
+                if let Ok(m) = measurement {
+                    let values = [
+                        m.bus_voltage_mv as i32,
+                        m.shunt_voltage_uv,
+                        m.current_ma,
+                        m.power_mw as i32,
+                        i32::from(m.die_temperature_centi_c),
+                        i32::from(m.diagnostic_flags),
+                    ];
+                    for (field, value) in reply[12..].chunks_exact_mut(4).zip(values) {
+                        field.copy_from_slice(&value.to_le_bytes());
+                    }
+                } else {
+                    reply[10] = 2;
+                }
             }
             let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
             let frame = FdFrame::new(Header::new_fd(id.into(), 48, false, true), &reply).unwrap();
@@ -200,6 +385,69 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         let embedded_can::Id::Extended(raw) = f.id() else {
             continue;
         };
+        #[cfg(feature = "stable-bench")]
+        if let Some(reply) = pdcan_protocol::answer_discovery(
+            ExtendedId::new(raw.as_raw()).unwrap(),
+            f.data(),
+            embassy_stm32::uid::uid(),
+            pdcan_protocol::NodeInfo {
+                node: NODE,
+                descriptor: DESCRIPTOR,
+                firmware: version,
+                bootloader: FirmwareVersion::ZERO,
+                partition_layout: PARTITION_LAYOUT_VERSION,
+            },
+        ) {
+            let _ = with_timeout(Duration::from_millis(50), bus.write_fd(&to_fd(reply))).await;
+            continue;
+        }
+        #[cfg(feature = "persistent-settings")]
+        if let Ok(req) =
+            pdcan_protocol::decode_control_request(ExtendedId::new(raw.as_raw()).unwrap(), f.data())
+        {
+            use pdcan_protocol::ControlCommand as C;
+            if req.node != NODE && req.node != pdcan_protocol::BROADCAST_NODE {
+                continue;
+            }
+            let result = if let Some(result) = recent.lookup(req) {
+                result
+            } else {
+                let was_inhibited = settings.inhibited();
+                if req.command == C::EmergencyDisable {
+                    fans.ch3().set_duty_cycle_fully_on();
+                    fans.ch1().set_duty_cycle_fully_on();
+                    saved_duty = [100; 2];
+                    duty_until = None;
+                }
+                let result = if writable || req.command == C::EmergencyDisable {
+                    settings.command(req.command)
+                } else {
+                    Err(pdcan_protocol::CommandResult::NotReady)
+                };
+                if settings.inhibited()
+                    || (result.is_ok()
+                        && (matches!(req.command, C::SetFan { .. })
+                            || (was_inhibited && req.command == C::AcknowledgeEmergency)))
+                {
+                    if settings.inhibited() || req.command == C::AcknowledgeEmergency {
+                        saved_duty = [100; 2];
+                    } else if let C::SetFan { fan, config } = req.command {
+                        saved_duty[fan.index()] = config.duty_percent;
+                    }
+                    fans.ch3().set_duty_cycle_percent(saved_duty[0]);
+                    fans.ch1().set_duty_cycle_percent(saved_duty[1]);
+                    duty_until = None;
+                }
+                recent.remember(req, result);
+                result
+            };
+            let _ = with_timeout(
+                Duration::from_millis(50),
+                bus.write_fd(&to_fd(settings::reply(NODE, req, result))),
+            )
+            .await;
+            continue;
+        }
         if let Some(reply) = rx.respond(ExtendedId::new(raw.as_raw()).unwrap(), f.data(), || {
             boot.mark_updated().map_err(|_| UpdateError::Storage)
         }) {

@@ -6,9 +6,15 @@ rust-version.workspace = true
 build = "build.rs"
 
 [features]
+stable-bench = ["persistent-settings"]
+persistent-settings = ["diag-loaded-update", "embassy-stm32/unstable-pac"]
+rate-control = []
+rate-4m = []
+rate-8m = []
 default = []
 diag-trial-image = []
 diag-loaded-update = ["diag-trial-image"]
+diag-watchdog-fans = ["diag-loaded-update", "embassy-stm32/unstable-pac"]
 firmware-bin = [
     "dep:cortex-m",
     "dep:cortex-m-rt",
@@ -81,5 +87,12 @@ workspace = true
 name = "backplane-diag"
 path = "src/bin/diag.rs"
 required-features = ["firmware-bin", "embedded-can"]
+test = false
+bench = false
+
+[[bin]]
+name = "backplane-can-rate-trial"
+path = "src/bin/can_rate_trial.rs"
+required-features = ["firmware-bin", "embedded-can", "embassy-stm32/unstable-pac"]
 test = false
 bench = false

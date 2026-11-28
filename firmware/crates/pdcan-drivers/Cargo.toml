@@ -4,9 +4,14 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+recovery-observer = []
+
 [dependencies]
+embedded-storage = "0.3"
 embedded-hal-async = "1.0"
 pdcan-types.workspace = true
+pdcan-protocol.workspace = true
 
 [dev-dependencies]
 futures-lite = "2.6"

@@ -46,6 +46,10 @@ impl<F: NorFlash> Receiver<F> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the six wire requests and their shared acknowledgement in one dispatch"
+    )]
     pub fn respond(
         &mut self,
         id: ExtendedId,
@@ -323,7 +327,7 @@ mod tests {
                         minor: 2,
                         patch: 3,
                     },
-                    image_size: image.len() as u32,
+                    image_size: u32::try_from(image.len()).unwrap(),
                     digest: Sha256Digest::from_bytes(Sha256::digest(image).into()),
                 },
             },
@@ -341,7 +345,8 @@ mod tests {
         let ack = begin(&mut rx, &image);
         assert_eq!(ack.error, UpdateError::None);
         for (i, part) in image.chunks(48).enumerate() {
-            rx.chunk(ack.session, (i * 48) as u32, part).unwrap();
+            rx.chunk(ack.session, u32::try_from(i * 48).unwrap(), part)
+                .unwrap();
         }
         assert_eq!(begin(&mut rx, &image).next_offset, 2101);
         rx.chunk(ack.session, 2016, &image[2016..2064]).unwrap();

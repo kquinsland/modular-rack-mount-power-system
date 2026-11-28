@@ -17,3 +17,6 @@ __bootloader_active_start = ORIGIN(ACTIVE) - __flash_bank_base;
 __bootloader_active_end = ORIGIN(ACTIVE) + LENGTH(ACTIVE) - __flash_bank_base;
 __bootloader_dfu_start = ORIGIN(DFU) - __flash_bank_base;
 __bootloader_dfu_end = ORIGIN(DFU) + LENGTH(DFU) - __flash_bank_base;
+
+/* Keep the settings driver within the application-owned CONFIG partition. */
+ASSERT(ORIGIN(CONFIG) == 0x0803E000 && LENGTH(CONFIG) == 8192, "settings flash geometry mismatch");

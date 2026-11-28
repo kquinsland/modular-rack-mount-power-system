@@ -32,6 +32,15 @@ bind_interrupts!(struct Irqs {
     FDCAN1_IT1 => can::IT1InterruptHandler<peripherals::FDCAN1>;
 });
 
+#[cfg(feature = "diag-irq-test")]
+#[path = "../irq_observer.rs"]
+mod irq_observer;
+
+#[cfg(feature = "persistent-settings")]
+#[path = "diag/persistent.rs"]
+mod persistent;
+#[cfg(feature = "persistent-settings")]
+use pdcan_drivers::settings::{self, Settings, Store};
 const STARTUP_PROFILE: pdcan_drivers::sw3538::FixedPdoPlan = pdcan_drivers::sw3538::FixedPdoPlan {
     pd_enabled: true,
     enabled_voltage_bits: 8,
@@ -41,6 +50,62 @@ const STARTUP_PROFILE: pdcan_drivers::sw3538::FixedPdoPlan = pdcan_drivers::sw35
     current_15v_10ma: 0,
     current_20v_10ma: 500,
 };
+
+fn startup_plan() -> Result<pdcan_drivers::sw3538::FixedPdoPlan, u8> {
+    #[cfg(feature = "diag-policy-9v")]
+    {
+        use pdcan_types::{CarrierPolicy, PdLimits};
+        let policy = CarrierPolicy {
+            enabled: true,
+            pd_limits: Some(PdLimits {
+                max_voltage_mv: 9_000,
+                max_current_ma: 2_500,
+                max_power_mw: 18_000,
+            }),
+        };
+        policy
+            .validate_for(
+                carrier_firmware::DESCRIPTOR,
+                Some(carrier_firmware::PD_LIMITS),
+            )
+            .map_err(|_| 4u8)?;
+        pdcan_drivers::sw3538::FixedPdoPlan::from_policy(policy).map_err(|_| 4)
+    }
+    #[cfg(not(feature = "diag-policy-9v"))]
+    {
+        Ok(STARTUP_PROFILE)
+    }
+}
+
+#[cfg(feature = "stable-bench")]
+static BUTTON_PRESS: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    (),
+> = embassy_sync::signal::Signal::new();
+
+#[cfg(feature = "stable-bench")]
+#[embassy_executor::task]
+async fn watch_button(button: embassy_stm32::gpio::Input<'static>) {
+    // Require a stable release after reset. A held contact must never identify at startup.
+    let mut armed = false;
+    let mut previous = button.is_high();
+    let mut changed = embassy_time::Instant::now();
+    loop {
+        embassy_time::Timer::after_millis(10).await;
+        let high = button.is_high();
+        if high != previous {
+            previous = high;
+            changed = embassy_time::Instant::now();
+        } else if changed.elapsed() >= Duration::from_millis(40) {
+            if high {
+                armed = true;
+            } else if armed {
+                armed = false;
+                BUTTON_PRESS.signal(());
+            }
+        }
+    }
+}
 
 // The isolated bench has one carrier, provisionally addressed as node 1.
 #[embassy_executor::main]
@@ -54,7 +119,10 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
             GPIOB,
             gpio::vals::{Moder, Odr},
         };
-        if GPIOB.moder().read().moder(3) == Moder::OUTPUT && GPIOB.odr().read().odr(3) == Odr::HIGH
+        if !cfg!(feature = "persistent-settings")
+            && !cfg!(feature = "diag-policy-9v")
+            && GPIOB.moder().read().moder(3) == Moder::OUTPUT
+            && GPIOB.odr().read().odr(3) == Odr::HIGH
         {
             Level::High
         } else {
@@ -63,6 +131,16 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     };
     #[cfg(not(feature = "carrier-warm-update"))]
     let initial_level = Level::Low;
+    #[cfg(feature = "stable-bench")]
+    _spawner.spawn(
+        watch_button(embassy_stm32::gpio::Input::new(
+            p.PC15,
+            embassy_stm32::gpio::Pull::None,
+        ))
+        .unwrap(),
+    );
+    #[cfg(feature = "diag-irq-test")]
+    irq_observer::start(_spawner, p.PC6, p.EXTI6);
     let mut enable = Output::new(p.PB3, initial_level, Speed::Low);
     #[cfg(feature = "diag-confirm-trial")]
     let mut watchdog = {
@@ -76,6 +154,17 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         embassy_sync::blocking_mutex::raw::NoopRawMutex,
         _,
     >::new(core::cell::RefCell::new(regions.bank1_region));
+    #[cfg(feature = "persistent-settings")]
+    let mut settings = Store::open(
+        embassy_embedded_hal::flash::partition::BlockingPartition::new(
+            &flash,
+            settings::OFFSET,
+            settings::SIZE,
+        ),
+        Settings::CARRIER,
+    );
+    #[cfg(feature = "persistent-settings")]
+    let pgood = embassy_stm32::gpio::Input::new(p.PA8, embassy_stm32::gpio::Pull::None);
     let partitions =
         embassy_boot_stm32::FirmwareUpdaterConfig::from_linkerfile_blocking(&flash, &flash);
     let mut aligned = embassy_boot_stm32::AlignedBuffer([0; 8]);
@@ -90,14 +179,26 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     config.timeout = Duration::from_millis(20);
     let mut i2c = i2c::I2c::new(p.I2C1, p.PB6, p.PB7, p.DMA1_CH1, p.DMA1_CH2, Irqs, config);
     let mut module = Sw3538::assuming_base_bank(DEFAULT_ADDRESS);
+    if initial_level == Level::High {
+        // MOD1 survived the MCU reset and can still be in either bank.
+        let synced = module.synchronize_retained_bank(&mut i2c).await.is_ok();
+        #[cfg(feature = "diag-recovery-test")]
+        if synced {
+            let _ = module.record_boot_bank_witnesses(&mut i2c).await;
+        }
+        #[cfg(not(feature = "diag-recovery-test"))]
+        let _ = synced;
+    }
     let ina = pdcan_drivers::ina237::Ina237::new(
         pdcan_drivers::ina237::DEFAULT_ADDRESS,
         carrier_firmware::INA237_CONFIG,
     );
     let mut vin_adc_ready = false;
     let mut ina_ready = false;
+    let mut saved_controls = None;
     let mut original = None;
     let mut last = None;
+    let mut bus_cache = pdcan_protocol::diag_bus::Replay::default();
     let mut cfg = CanConfigurator::new(p.FDCAN1, p.PB0, p.PB1, Irqs);
     cfg.set_bitrate(CAN_NOMINAL_BITRATE);
     cfg.set_fd_data_bitrate(CAN_DATA_BITRATE, false);
@@ -116,7 +217,11 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     );
     let mut bus = cfg.into_normal_mode();
     #[cfg(feature = "diag-confirm-trial")]
-    let writable = if matches!(boot_state, Ok(embassy_boot_stm32::State::Swap)) {
+    let is_trial = matches!(boot_state, Ok(embassy_boot_stm32::State::Swap));
+    #[cfg(feature = "diag-watchdog-trial")]
+    let stop_feeding_at = embassy_time::Instant::now() + Duration::from_secs(2);
+    #[cfg(feature = "diag-confirm-trial")]
+    let writable = if is_trial && !cfg!(feature = "diag-watchdog-trial") {
         // Validate the inherited enable state without disturbing the PD contract.
         let mut manufacturer = [0; 2];
         let uid = embassy_stm32::uid::uid();
@@ -139,6 +244,8 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
             && manufacturer == 0x5449u16.to_be_bytes()
             && ina.configure(&mut i2c).await.is_ok()
             && ina.read_measurement(&mut i2c).await.is_ok();
+        #[cfg(feature = "persistent-settings")]
+        let healthy = healthy && settings.healthy() && pgood.is_high();
         if !healthy
             || boot.mark_booted().is_err()
             || !matches!(boot.get_state(), Ok(embassy_boot_stm32::State::Boot))
@@ -149,14 +256,150 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     } else {
         writable
     };
+    #[cfg(feature = "diag-policy-recovery")]
+    let mut supervision = None;
+    #[cfg(feature = "diag-policy-recovery")]
+    let (mut poll_at, mut last_edge, mut first_error) = (embassy_time::Instant::now(), 0, None);
+    #[cfg(feature = "persistent-settings")]
+    let mut recent = settings::RecentCommands::default();
+    #[cfg(feature = "persistent-settings")]
+    let mut startup_trace = persistent::StartupTrace::default();
+    #[cfg(feature = "persistent-settings")]
+    let mut restore_at = {
+        let cause = embassy_stm32::pac::RCC.csr2().read();
+        let genuine_cold =
+            cause.pwrrstf() && !cause.iwdgrstf() && !cause.wwdgrstf() && !cause.sftrstf();
+        let uid = pdcan_types::NodeUid::from_bytes(embassy_stm32::uid::uid());
+        let delay = u64::from(pdcan_core::carrier_startup_delay_ms(uid));
+        (genuine_cold
+            && writable
+            && !is_trial
+            && !settings.inhibited()
+            && matches!(settings.settings(),Settings::Carrier(p) if p.enabled))
+        .then(|| embassy_time::Instant::now() + Duration::from_millis(delay))
+    };
     let mut updater = carrier_firmware::update::receiver(partitions.dfu, writable);
+    #[cfg(feature = "diag-watchdog-running")]
+    let mut fault_deadline = None;
     loop {
         #[cfg(feature = "diag-confirm-trial")]
         let received = {
+            // Allow the host to witness the trial version, then expire the real
+            // IWDG. A normal application never enters this bench-only path.
+            #[cfg(feature = "diag-watchdog-trial")]
+            if is_trial && embassy_time::Instant::now() >= stop_feeding_at {
+                core::future::pending::<()>().await;
+            }
+            #[cfg(feature = "diag-watchdog-running")]
+            if !is_trial && !embassy_stm32::pac::RCC.csr2().read().iwdgrstf() {
+                if enable.is_set_high() {
+                    let now = embassy_time::Instant::now();
+                    let deadline =
+                        fault_deadline.get_or_insert_with(|| now + Duration::from_secs(30));
+                    if now >= *deadline {
+                        #[cfg(feature = "diag-watchdog-stale-marker")]
+                        {
+                            // Model a hang after publishing the real handoff but before SYSRESETREQ.
+                            embassy_stm32::pac::RCC.csr2().modify(|r| r.set_rmvf(true));
+                            carrier_power_handoff::request();
+                        }
+                        core::future::pending::<()>().await;
+                    }
+                } else {
+                    fault_deadline = None;
+                }
+            }
             watchdog.pet();
-            let Ok(result) =
-                embassy_time::with_timeout(Duration::from_millis(250), bus.read_fd()).await
-            else {
+            #[cfg(feature = "stable-bench")]
+            if BUTTON_PRESS.try_take().is_some() {
+                let event = pdcan_protocol::encode_button_press(
+                    1,
+                    pdcan_types::NodeUid::from_bytes(embassy_stm32::uid::uid()),
+                )
+                .unwrap();
+                let id = embedded_can::ExtendedId::new(event.id().get()).unwrap();
+                let frame =
+                    FdFrame::new(Header::new_fd(id.into(), 12, false, true), event.payload())
+                        .unwrap();
+                let _ = embassy_time::with_timeout(Duration::from_millis(20), bus.write_fd(&frame))
+                    .await;
+            }
+
+            #[cfg(feature = "persistent-settings")]
+            {
+                if !pgood.is_high() && enable.is_set_high() {
+                    startup_trace.finish(
+                        persistent::Stop::PgoodAfterEnable,
+                        pdcan_protocol::CommandResult::HardwareFault,
+                    );
+                    enable.set_low();
+                    supervision = None;
+                }
+                if restore_at.is_some_and(|when| embassy_time::Instant::now() >= when) {
+                    restore_at = None;
+                    let Settings::Carrier(policy) = settings.settings() else {
+                        unreachable!()
+                    };
+                    startup_trace.begin(1);
+                    supervision = persistent::enable_policy(
+                        &mut startup_trace,
+                        policy,
+                        &mut enable,
+                        &pgood,
+                        &ina,
+                        &mut module,
+                        &mut i2c,
+                    )
+                    .await
+                    .ok();
+                }
+            }
+
+            #[cfg(not(feature = "diag-policy-recovery"))]
+            let timeout = Duration::from_millis(250);
+            #[cfg(feature = "diag-policy-recovery")]
+            let mut timeout = Duration::from_millis(250);
+            #[cfg(feature = "diag-policy-recovery")]
+            if let Some(desired) = supervision {
+                let now = embassy_time::Instant::now();
+                let edge = irq_observer::edge_count();
+                if now >= poll_at || edge != last_edge {
+                    last_edge = edge;
+                    let verified = async {
+                        if first_error.is_some() {
+                            module.synchronize_retained_bank(&mut i2c).await.ok()?;
+                        }
+                        if module.live_policy(&mut i2c).await.ok()? != desired {
+                            irq_observer::policy_mismatch_detected();
+                            module.restore_live_policy(&mut i2c, desired).await.ok()?;
+                            if module.live_policy(&mut i2c).await.ok()? != desired {
+                                return None;
+                            }
+                            if desired.permits_advertisement() {
+                                module.send_source_capabilities(&mut i2c).await.ok()?;
+                            }
+                        }
+                        module.service_port_irq(&mut i2c).await.ok()
+                    }
+                    .await;
+                    if verified.is_some() {
+                        first_error = None;
+                    } else if now - *first_error.get_or_insert(now) > Duration::from_millis(350) {
+                        #[cfg(feature = "persistent-settings")]
+                        startup_trace.finish(
+                            persistent::Stop::Supervision,
+                            pdcan_protocol::CommandResult::VerifyFailed,
+                        );
+                        enable.set_low();
+                        supervision = None;
+                        last = None;
+                        first_error = None;
+                    }
+                    poll_at = now + Duration::from_millis(100);
+                }
+                timeout = Duration::from_millis(20);
+            }
+            let Ok(result) = embassy_time::with_timeout(timeout, bus.read_fd()).await else {
                 continue;
             };
             result
@@ -172,9 +415,126 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                 && packet.header().bit_rate_switching()
                 && !packet.header().rtr()
             {
+                #[cfg(feature = "stable-bench")]
+                if let Some(reply) = pdcan_protocol::answer_discovery(
+                    pdcan_protocol::ExtendedId::new(id.as_raw()).unwrap(),
+                    packet.data(),
+                    embassy_stm32::uid::uid(),
+                    pdcan_protocol::NodeInfo {
+                        node: 1,
+                        descriptor: carrier_firmware::DESCRIPTOR,
+                        firmware: carrier_firmware::update::VERSION,
+                        bootloader: pdcan_types::FirmwareVersion::ZERO,
+                        partition_layout: carrier_firmware::PARTITION_LAYOUT_VERSION,
+                    },
+                ) {
+                    let id = embedded_can::ExtendedId::new(reply.id().get()).unwrap();
+                    let frame = FdFrame::new(
+                        Header::new_fd(id.into(), reply.payload().len() as u8, false, true),
+                        reply.payload(),
+                    )
+                    .unwrap();
+                    let _ =
+                        embassy_time::with_timeout(Duration::from_millis(50), bus.write_fd(&frame))
+                            .await;
+                    continue;
+                }
+                #[cfg(feature = "persistent-settings")]
+                if let Ok(req) = pdcan_protocol::decode_control_request(
+                    pdcan_protocol::ExtendedId::new(id.as_raw()).unwrap(),
+                    packet.data(),
+                ) {
+                    use pdcan_protocol::{CommandResult, ControlCommand as C};
+                    if req.node != 1 && req.node != pdcan_protocol::BROADCAST_NODE {
+                        continue;
+                    }
+                    let result = if let Some(result) = recent.lookup(req) {
+                        result
+                    } else {
+                        let old = settings.settings();
+                        if req.command == C::EmergencyDisable {
+                            enable.set_low();
+                            supervision = None;
+                            restore_at = None;
+                        }
+                        let mut result = if !pgood.is_high()
+                            && (req.command == C::AcknowledgeEmergency
+                                || matches!(req.command,C::SetCarrierPolicy(p) if p.enabled))
+                        {
+                            Err(CommandResult::HardwareFault)
+                        } else if writable || req.command == C::EmergencyDisable {
+                            settings.command(req.command)
+                        } else {
+                            Err(CommandResult::NotReady)
+                        };
+                        if settings.inhibited() {
+                            enable.set_low();
+                            supervision = None;
+                            restore_at = None;
+                        } else if result.is_ok() && matches!(req.command, C::SetCarrierPolicy(_)) {
+                            restore_at = None;
+                            let Settings::Carrier(policy) = settings.settings() else {
+                                unreachable!()
+                            };
+                            if !policy.enabled {
+                                enable.set_low();
+                                supervision = None;
+                            } else if !enable.is_set_high() || old != settings.settings() {
+                                startup_trace.begin(2);
+                                let applied = persistent::enable_policy(
+                                    &mut startup_trace,
+                                    policy,
+                                    &mut enable,
+                                    &pgood,
+                                    &ina,
+                                    &mut module,
+                                    &mut i2c,
+                                )
+                                .await;
+                                result = applied.as_ref().map(|_| ()).map_err(|e| *e);
+                                if applied.is_err() {
+                                    // A rejected explicit enable must not become a future cold-start enable.
+                                    let disabled = pdcan_types::CarrierPolicy {
+                                        enabled: false,
+                                        ..policy
+                                    };
+                                    if let Err(storage) =
+                                        settings.command(C::SetCarrierPolicy(disabled))
+                                    {
+                                        result = Err(storage);
+                                    }
+                                }
+                                supervision = applied.ok();
+                                first_error = None;
+                            }
+                        }
+                        recent.remember(req, result);
+                        result
+                    };
+                    let response = settings::reply(1, req, result);
+                    let frame = FdFrame::new(
+                        Header::new_fd(
+                            embedded_can::ExtendedId::new(response.id().get())
+                                .unwrap()
+                                .into(),
+                            response.payload().len() as u8,
+                            false,
+                            true,
+                        ),
+                        response.payload(),
+                    )
+                    .unwrap();
+                    let _ =
+                        embassy_time::with_timeout(Duration::from_millis(50), bus.write_fd(&frame))
+                            .await;
+                    continue;
+                }
                 if let Ok(id) = pdcan_protocol::ExtendedId::new(id.as_raw())
                     && let Some(frame) = updater.respond(id, packet.data(), || {
-                        #[cfg(not(feature = "carrier-warm-update"))]
+                        #[cfg(any(
+                            not(feature = "carrier-warm-update"),
+                            feature = "persistent-settings"
+                        ))]
                         enable.set_low();
                         boot.mark_updated()
                             .map_err(|_| pdcan_types::UpdateError::Storage)
@@ -202,6 +562,91 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
             continue;
         }
         if packet.id() != &req.into() || packet.header().rtr() {
+            continue;
+        }
+        #[cfg(feature = "diag-startup-trace")]
+        if packet.header().fdcan()
+            && packet.header().bit_rate_switching()
+            && let Some(data) =
+                startup_trace.reply(packet.data(), enable.is_set_high(), pgood.is_high())
+        {
+            let id = StandardId::new(diag::RESPONSE_ID).unwrap();
+            let frame = FdFrame::new(Header::new_fd(id.into(), 32, false, true), &data).unwrap();
+            let _ =
+                embassy_time::with_timeout(Duration::from_millis(50), bus.write_fd(&frame)).await;
+            continue;
+        }
+        #[cfg(feature = "persistent-settings")]
+        if packet.header().fdcan()
+            && packet.header().bit_rate_switching()
+            && let Some(data) = settings.readback(packet.data())
+        {
+            let id = embedded_can::StandardId::new(diag::RESPONSE_ID).unwrap();
+            let frame = FdFrame::new(Header::new_fd(id.into(), 48, false, true), &data).unwrap();
+            let _ =
+                embassy_time::with_timeout(Duration::from_millis(50), bus.write_fd(&frame)).await;
+            continue;
+        }
+        #[cfg(feature = "persistent-settings")]
+        if packet.data().get(1).is_none_or(|op| {
+            !matches!(
+                *op,
+                diag::STATUS
+                    | diag::INA_SAMPLE
+                    | diag::MODULE_SAMPLE
+                    | diag::PDO_SETTINGS
+                    | diag::MODULE_STATUS
+                    | diag::IDENTITY
+            )
+        }) {
+            continue;
+        }
+        if packet.header().fdcan()
+            && packet.header().bit_rate_switching()
+            && let Ok(request) = <&pdcan_protocol::diag_bus::Frame>::try_from(packet.data())
+            && request[0] == diag::VERSION
+            && request[10] == 1
+            && (pdcan_protocol::diag_bus::PROBE..=pdcan_protocol::diag_bus::UPDATE)
+                .contains(&request[1])
+        {
+            let known = (request[12] == DEFAULT_ADDRESS).then_some(&mut module);
+            let response = pdcan_drivers::diag_bus::handle(
+                &mut i2c,
+                known,
+                enable.is_set_high(),
+                &mut bus_cache,
+                request,
+            )
+            .await;
+            #[cfg(feature = "diag-policy-recovery")]
+            if request[12] == DEFAULT_ADDRESS
+                && response[18] == 0
+                && (matches!(
+                    request[1],
+                    pdcan_protocol::diag_bus::WRITE | pdcan_protocol::diag_bus::UPDATE
+                ) || (request[1] == pdcan_protocol::diag_bus::TRANSFER && request[16] > 1))
+            {
+                // Manual raw register writes take ownership until the next managed command.
+                supervision = None;
+                first_error = None;
+            }
+            let id = StandardId::new(diag::RESPONSE_ID).unwrap();
+            bus.write_fd(
+                &FdFrame::new(Header::new_fd(id.into(), 64, false, true), &response).unwrap(),
+            )
+            .await;
+            continue;
+        }
+        #[cfg(feature = "diag-irq-test")]
+        if packet.header().fdcan()
+            && packet.header().bit_rate_switching()
+            && let Some(response) = irq_observer::snapshot(packet.data())
+        {
+            let id = StandardId::new(diag::RESPONSE_ID).unwrap();
+            bus.write_fd(
+                &FdFrame::new(Header::new_fd(id.into(), 48, false, true), &response).unwrap(),
+            )
+            .await;
             continue;
         }
         let classic = !packet.header().fdcan();
@@ -294,11 +739,55 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
             _ => {
                 let mut response = *request;
                 response[10] = match request[1] {
+                    #[cfg(feature = "diag-irq-test")]
+                    128 if !classic && enable.is_set_high() => {
+                        // Deliberately omit ON's policy writes to expose MOD1 reset defaults.
+                        #[cfg(feature = "diag-recovery-test")]
+                        irq_observer::start_fault_window();
+                        enable.set_low();
+                        embassy_time::Timer::after_millis(800).await;
+                        enable.set_high();
+                        0
+                    }
+                    #[cfg(feature = "diag-recovery-test")]
+                    129 if !classic && enable.is_set_high() => {
+                        // Select the extended bank behind the driver's back. Require the
+                        // 20 V test signature before acknowledging and resetting.
+                        let selected = async {
+                            for byte in [0x20, 0x40, 0x80, 0x81] {
+                                i2c.write(DEFAULT_ADDRESS, &[0x10, byte]).await?;
+                            }
+                            let mut value = [0];
+                            i2c.write_read(DEFAULT_ADDRESS, &[0x24], &mut value).await?;
+                            Ok::<_, i2c::Error>(value[0] == 8)
+                        }
+                        .await;
+                        if selected == Ok(true) {
+                            response[11] = 1;
+                            response[12] = 8;
+                            let id = StandardId::new(diag::RESPONSE_ID).unwrap();
+                            bus.write_fd(
+                                &FdFrame::new(
+                                    Header::new_fd(id.into(), 16, false, true),
+                                    &response,
+                                )
+                                .unwrap(),
+                            )
+                            .await;
+                            embassy_time::Timer::after_millis(10).await;
+                            embassy_stm32::pac::RCC.csr2().modify(|r| r.set_rmvf(true));
+                            carrier_power_handoff::request();
+                            cortex_m::peripheral::SCB::sys_reset();
+                        }
+                        enable.set_low();
+                        2
+                    }
                     diag::STATUS => 0,
                     diag::ON => {
                         if enable.is_set_high() {
                             0
                         } else {
+                            saved_controls = None;
                             original = None;
                             vin_adc_ready = false;
                             module = Sw3538::assuming_base_bank(DEFAULT_ADDRESS);
@@ -316,16 +805,15 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                                     module = Sw3538::assuming_base_bank(DEFAULT_ADDRESS);
                                     embassy_time::Timer::after_millis(1).await;
                                 }
+                                let plan = startup_plan()?;
                                 module
-                                    .apply_fixed_pdo_plan(&mut i2c, STARTUP_PROFILE)
+                                    .apply_fixed_pdo_plan(&mut i2c, plan)
                                     .await
                                     .map_err(|_| 2u8)?;
-                                let r = module.pdo_settings(&mut i2c).await.map_err(|_| 2u8)?;
-                                if r[0] & 3 != 3
-                                    || r[1] & 0xa0 != 0x20
-                                    || r[2] != 125
-                                    || r[3] >> 6 != 0
-                                    || module.voltage_options(&mut i2c).await.map_err(|_| 2u8)? != 8
+                                if !module
+                                    .verify_fixed_pdo_plan(&mut i2c, plan)
+                                    .await
+                                    .map_err(|_| 2u8)?
                                 {
                                     return Err(4u8);
                                 }
@@ -349,6 +837,10 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                     _ if enable.is_set_low() => 1,
                     diag::PDO_SETTINGS | diag::PDO_100W | diag::PDO_100W_UNMARKED => {
                         let result = async {
+                            if cfg!(feature = "diag-policy-9v") && request[1] != diag::PDO_SETTINGS
+                            {
+                                return Err(6u8);
+                            }
                             let settings = module.pdo_settings(&mut i2c).await.map_err(|_| 2u8)?;
                             if request[1] != diag::PDO_SETTINGS {
                                 if settings[0] & 2 == 0 {
@@ -403,6 +895,102 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                         }
                         Err(_) => 2,
                     },
+                    diag::USB_C_PATH | diag::USB_C_IGNORE_NO_LOAD => {
+                        let result = async {
+                            let change = request[1] == diag::USB_C_IGNORE_NO_LOAD;
+                            if change
+                                && module.port_controls(&mut i2c).await.map_err(|_| 2u8)?[..3]
+                                    != [0, 0, 0]
+                            {
+                                return Err(6u8);
+                            }
+                            let regs =
+                                module.usb_c_path(&mut i2c, change).await.map_err(|_| 2u8)?;
+                            if change && regs[2] & 32 != 0 {
+                                return Err(4u8);
+                            }
+                            response[12..15].copy_from_slice(&regs);
+                            Ok(())
+                        }
+                        .await;
+                        result.err().unwrap_or(0)
+                    }
+                    diag::TYPEC_LIMIT | diag::TYPEC_1500 | diag::TYPEC_3000 => {
+                        let result = async {
+                            if request[1] != diag::TYPEC_LIMIT {
+                                let controls =
+                                    module.port_controls(&mut i2c).await.map_err(|_| 2u8)?;
+                                if controls[..3] != [0, 0, 0] {
+                                    return Err(6u8);
+                                }
+                                module
+                                    .set_typec_3a(&mut i2c, request[1] == diag::TYPEC_3000)
+                                    .await
+                                    .map_err(|_| 2u8)?;
+                            }
+                            let regs = module
+                                .typec_current_registers(&mut i2c)
+                                .await
+                                .map_err(|_| 2u8)?;
+                            if request[1] != diag::TYPEC_LIMIT
+                                && ((regs[0] & 8 != 0) != (request[1] == diag::TYPEC_3000))
+                            {
+                                return Err(4u8);
+                            }
+                            response[12..14].copy_from_slice(&regs);
+                            Ok(())
+                        }
+                        .await;
+                        result.err().unwrap_or(0)
+                    }
+                    diag::PORT_CONTROLS
+                    | diag::CC_UNDRIVE
+                    | diag::FIXED_5V
+                    | diag::TYPEC_ONLY
+                    | diag::PORT_RESTORE => {
+                        let result = async {
+                            let state = module.port_controls(&mut i2c).await.map_err(|_| 2u8)?;
+                            if request[1] == diag::PORT_CONTROLS {
+                                response[12..].copy_from_slice(&state);
+                                return Ok(());
+                            }
+                            let mut desired = state;
+                            match request[1] {
+                                diag::CC_UNDRIVE => desired[0] = 2,
+                                diag::TYPEC_ONLY => {
+                                    desired[1] = 0;
+                                    desired[2] = 0;
+                                }
+                                diag::FIXED_5V => {
+                                    // Require manual PPS configuration (0x125 bit 6 clear).
+                                    if module.pdo_settings(&mut i2c).await.map_err(|_| 2u8)?[1]
+                                        & 0x40
+                                        != 0
+                                    {
+                                        return Err(6u8);
+                                    }
+                                    desired[3] = 0;
+                                }
+                                _ => desired = saved_controls.ok_or(3u8)?,
+                            }
+                            saved_controls.get_or_insert(state);
+                            module
+                                .apply_port_controls(&mut i2c, desired)
+                                .await
+                                .map_err(|_| 2u8)?;
+                            let actual = module.port_controls(&mut i2c).await.map_err(|_| 2u8)?;
+                            if actual != desired {
+                                return Err(4u8);
+                            }
+                            response[12..].copy_from_slice(&actual);
+                            if request[1] == diag::PORT_RESTORE {
+                                saved_controls = None;
+                            }
+                            Ok(())
+                        }
+                        .await;
+                        result.err().unwrap_or(0)
+                    }
                     diag::FIVE_VOLTS | diag::RESTORE => {
                         let result = async {
                             if original.is_none() && request[1] == diag::FIVE_VOLTS {
@@ -434,6 +1022,38 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                     }
                     _ => 5,
                 };
+                #[cfg(feature = "diag-policy-recovery")]
+                if response[10] == 0 {
+                    if !enable.is_set_high() {
+                        supervision = None;
+                        first_error = None;
+                    } else if matches!(request[1], diag::FIXED_5V)
+                        || (supervision.is_some()
+                            && matches!(
+                                request[1],
+                                diag::FIVE_VOLTS
+                                    | diag::RESTORE
+                                    | diag::PDO_100W
+                                    | diag::PDO_100W_UNMARKED
+                                    | diag::CC_UNDRIVE
+                                    | diag::PORT_RESTORE
+                                    | diag::TYPEC_ONLY
+                                    | diag::TYPEC_1500
+                                    | diag::TYPEC_3000
+                                    | diag::USB_C_IGNORE_NO_LOAD
+                            ))
+                    {
+                        if let Ok(policy) = module.live_policy(&mut i2c).await {
+                            supervision = Some(policy);
+                            first_error = None;
+                        } else {
+                            enable.set_low();
+                            supervision = None;
+                            first_error = None;
+                            response[10] = 2;
+                        }
+                    }
+                }
                 response[11] = u8::from(enable.is_set_high());
                 last = Some((*request, response));
                 response

@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod hardware;
+
 use core::fmt;
 
 pub const SHA256_DIGEST_LENGTH: usize = 32;
@@ -420,6 +422,23 @@ impl PdLimits {
         }
         Ok(self)
     }
+
+    /// An enabled fixed-PDO source must be able to encode its mandatory 5 V offer.
+    pub fn validate_sw3538(self, ceiling: Self, enabled: bool) -> Result<Self, InvalidPdLimits> {
+        self.validate_for(ceiling)?;
+        if enabled {
+            if self.max_voltage_mv < 5_000 {
+                return Err(InvalidPdLimits::Voltage);
+            }
+            if self.max_current_ma < 10 {
+                return Err(InvalidPdLimits::Current);
+            }
+            if self.max_power_mw < 50 {
+                return Err(InvalidPdLimits::Power);
+            }
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -454,6 +473,14 @@ impl CarrierPolicy {
             .capabilities
             .contains(CapabilityFlags::USB_PD_CONTROL);
         match (supports_pd, self.pd_limits, ceiling) {
+            (true, Some(limits), Some(maximum))
+                if descriptor.carrier_profile == Some(CarrierProfile::Sw3538) =>
+            {
+                limits
+                    .validate_sw3538(maximum, self.enabled)
+                    .map(|_| self)
+                    .map_err(InvalidCarrierPolicy::Limits)
+            }
             (true, Some(limits), Some(maximum)) => limits
                 .validate_for(maximum)
                 .map(|_| self)
@@ -882,6 +909,35 @@ mod tests {
             excessive.validate_for(sw3538_descriptor(), Some(PdLimits::SW3538_SAFE_MAX)),
             Err(InvalidCarrierPolicy::Limits(InvalidPdLimits::Power))
         );
+    }
+
+    #[test]
+    fn sw3538_enabled_policy_requires_an_encodable_five_volt_offer() {
+        for (mv, ma, mw, error) in [
+            (4_999, 10, 50, Some(InvalidPdLimits::Voltage)),
+            (5_000, 9, 50, Some(InvalidPdLimits::Current)),
+            (5_000, 10, 49, Some(InvalidPdLimits::Power)),
+            (5_000, 10, 50, None),
+        ] {
+            for enabled in [false, true] {
+                let policy = CarrierPolicy {
+                    enabled,
+                    pd_limits: Some(PdLimits {
+                        max_voltage_mv: mv,
+                        max_current_ma: ma,
+                        max_power_mw: mw,
+                    }),
+                };
+                assert_eq!(
+                    policy.validate_for(sw3538_descriptor(), Some(PdLimits::SW3538_SAFE_MAX)),
+                    if enabled {
+                        error.map_or(Ok(policy), |err| Err(InvalidCarrierPolicy::Limits(err)))
+                    } else {
+                        Ok(policy)
+                    }
+                );
+            }
+        }
     }
 
     #[test]

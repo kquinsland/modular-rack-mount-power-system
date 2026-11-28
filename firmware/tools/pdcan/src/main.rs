@@ -1,5 +1,10 @@
+mod bus_cli;
 mod cli;
 mod error;
+#[cfg(target_os = "linux")]
+mod fan_calibration;
+#[cfg(target_os = "linux")]
+mod monitor_json;
 
 use std::{fmt::Write as _, fs, process::ExitCode};
 
@@ -28,6 +33,48 @@ fn main() -> ExitCode {
                 eprintln!("pdcan [{}]: {error}", error.code());
             }
             ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+fn print_hardware_map(board: &pdcan_types::hardware::BoardMap, json: bool, node: Option<u8>) {
+    if json {
+        let fans: Vec<_> = board
+            .fans
+            .iter()
+            .enumerate()
+            .map(|(id, fan)| {
+                serde_json::json!({
+                    "label": fan.label, "header": fan.connector, "wire_id": id,
+                    "pwm_gpio": fan.pwm.to_string(), "tach_gpio": fan.tach.to_string(),
+                })
+            })
+            .collect();
+        let signals: serde_json::Map<_, _> = board
+            .signals
+            .iter()
+            .map(|(label, pin)| {
+                (
+                    (*label).to_owned(),
+                    serde_json::Value::String(pin.to_string()),
+                )
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({"board":board.name, "hardware_revision":board.revision.get(),
+            "node":node, "fans":fans,"signals":signals})
+        );
+    } else {
+        println!("{}", board.name);
+        for (id, fan) in board.fans.iter().enumerate() {
+            println!(
+                "  {}  {}  wire ID {}  supply PWM {}  tach {}",
+                fan.label, fan.connector, id, fan.pwm, fan.tach
+            );
+        }
+        for (signal, pin) in board.signals {
+            println!("  {signal:<22} {pin}");
         }
     }
 }
@@ -152,6 +199,7 @@ fn run_network(_arguments: &[String]) -> CliResult<()> {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    pub(crate) mod topology;
     use std::{
         collections::BTreeMap,
         io::ErrorKind,
@@ -210,6 +258,43 @@ mod linux {
             Some("diag") => diag_command(&options, &command[1..]),
             Some("monitor") => monitor(&options, &command[1..]),
             Some("scan") => scan(&options, None),
+            Some("hardware-map") => {
+                let node = parse_node(&command[1])?;
+                let nodes = discover(&options, Some(node))?;
+                if nodes.len() != 1 {
+                    return Err(format!("multiple UIDs claim node {}", node.get()).into());
+                }
+                let desc = nodes.values().next().unwrap().node_info.descriptor;
+                let board = pdcan_types::hardware::for_descriptor(desc).ok_or_else(|| {
+                    format!(
+                        "no GPIO map for {:?} profile {:?} revision {}",
+                        desc.role,
+                        desc.carrier_profile,
+                        desc.hardware_revision.get()
+                    )
+                })?;
+                super::print_hardware_map(board, options.json, Some(node.get()));
+                Ok(())
+            }
+            Some("listen-button") => {
+                let socket = open(&options)?;
+                loop {
+                    let f = read_fd(&socket, &options.interface)?;
+                    if let Some((id, data)) = protocol_frame(&f)
+                        && let Ok((node, uid)) = pdcan_protocol::decode_button_press(id, data)
+                    {
+                        if options.json {
+                            println!(
+                                "{}",
+                                serde_json::json!({"event":"button_press","uid":format_uid(uid),"node":node})
+                            );
+                        } else {
+                            println!("uid={} node={node}", format_uid(uid));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             Some("info") => {
                 let [node] = &command[1..] else {
                     return Err("info requires NODE".into());
@@ -305,31 +390,104 @@ mod linux {
     }
 
     fn diag_command(options: &Options, arguments: &[String]) -> CliResult<()> {
-        use pdcan_protocol::diag::*;
-        use socketcan::{CanDataFrame, StandardId};
-        let [name] = arguments else {
+        println!("{}", diag_exchange(options, arguments)?);
+        Ok(())
+    }
+
+    pub(super) fn calibrate_fans(
+        network: &crate::cli::NetworkArgs,
+        log: Option<&std::path::Path>,
+    ) -> CliResult<()> {
+        let mut arguments = Vec::new();
+        network.append_to(&mut arguments);
+        let (mut options, _) = parse_options(&arguments)?;
+        // A failed transaction must return well inside the firmware's 30 s lease.
+        options.timeout = options.timeout.min(Duration::from_secs(1));
+        options.retries = options.retries.min(1);
+        crate::fan_calibration::run(&network.interface, log, |args| {
+            options.request_id = generated_request_id();
+            diag_exchange(&options, args)
+        })
+    }
+
+    fn telemetry_fields(name: &str, op: u8, bytes: &[u8], backplane: bool) -> serde_json::Value {
+        use pdcan_protocol::diag::{FAN_TACH_SAMPLE, INA_SAMPLE, SETTINGS};
+        if op == SETTINGS {
+            return crate::monitor_json::settings_fields(bytes, backplane);
+        }
+        if op == FAN_TACH_SAMPLE {
+            let mut result = crate::monitor_json::tach_fields(bytes);
+            result["operation"] = name.into();
+            return result;
+        }
+        let names: &[&str] = if op == INA_SAMPLE {
+            &[
+                "bus_mV",
+                "shunt_uV",
+                "current_mA",
+                "power_mW",
+                "die_centiC",
+                "flags",
+            ]
+        } else {
+            &["input_uV", "output_uV", "port1_uA", "port2_uA"]
+        };
+        let mut result = serde_json::json!({"operation":name});
+        if !backplane {
+            result["pd_enable"] = (bytes[11] != 0).into();
+        }
+        for (key, chunk) in names.iter().zip(bytes[12..].as_chunks::<4>().0) {
+            result[*key] = i32::from_le_bytes(*chunk).into();
+        }
+        result
+    }
+
+    fn diagnostic_request<'a>(
+        options: &Options,
+        arguments: &'a [String],
+    ) -> CliResult<(&'a str, [u8; 16], bool)> {
+        use pdcan_protocol::diag::{FAN_DUTY, VERSION};
+        let Some((name, params)) = arguments.split_first() else {
             return Err("expected diagnostic operation".into());
         };
-        let op = match name.as_str() {
-            "status" => STATUS,
-            "on" => ON,
-            "off" => OFF,
-            "identity" => IDENTITY,
-            "module-status" => MODULE_STATUS,
-            "ina-sample" | "backplane-ina-sample" => INA_SAMPLE,
-            "module-sample" => MODULE_SAMPLE,
-            "pdo-settings" => PDO_SETTINGS,
-            "pdo-100w" => PDO_100W,
-            "pdo-100w-unmarked" => PDO_100W_UNMARKED,
-            "five-volts" => FIVE_VOLTS,
-            "restore" => RESTORE,
-            _ => return Err("unknown diagnostic operation".into()),
-        };
+        let op = crate::monitor_json::DIAG_OPS
+            .iter()
+            .find(|(label, _)| *label == name)
+            .map(|(_, op)| *op)
+            .ok_or("unknown diagnostic operation")?;
         let mut data = [0; 16];
         data[0] = VERSION;
         data[1] = op;
         data[2..10].copy_from_slice(&options.request_id.0.to_le_bytes());
-        let backplane = name == "backplane-ina-sample";
+        if op == FAN_DUTY {
+            let [fan1, fan2] = params else {
+                return Err("fan-duty needs FAN1 and FAN2 percentages".into());
+            };
+            for (dst, value) in data[10..12].iter_mut().zip([fan1, fan2]) {
+                *dst = value.parse().map_err(|_| "invalid fan duty")?;
+                if *dst > 100 {
+                    return Err("fan duty exceeds 100%".into());
+                }
+            }
+        } else if !params.is_empty() {
+            return Err("unexpected diagnostic arguments".into());
+        }
+        let backplane = op == FAN_DUTY
+            || matches!(
+                name.as_str(),
+                "backplane-ina-sample" | "backplane-fan-tach" | "backplane-settings"
+            );
+        Ok((name, data, backplane))
+    }
+
+    fn diag_exchange(options: &Options, arguments: &[String]) -> CliResult<serde_json::Value> {
+        use pdcan_protocol::diag::{
+            BACKPLANE_REQUEST_ID, BACKPLANE_RESPONSE_ID, FAN_DUTY, FAN_TACH_SAMPLE, INA_SAMPLE,
+            MODULE_SAMPLE, REQUEST_ID, RESPONSE_ID, SETTINGS, expand_classic_response,
+        };
+        use socketcan::{CanDataFrame, StandardId};
+        let (name, data, backplane) = diagnostic_request(options, arguments)?;
+        let op = data[1];
         let (request_id, response_id) = if backplane {
             (BACKPLANE_REQUEST_ID, BACKPLANE_RESPONSE_ID)
         } else {
@@ -343,9 +501,9 @@ mod linux {
             .map_err(|e| CliError::Transport(e.to_string()))?
             .trim()
             == "16";
-        let telemetry = matches!(op, INA_SAMPLE | MODULE_SAMPLE);
-        if classic && telemetry {
-            return Err("telemetry requires CAN FD".into());
+        let telemetry = matches!(op, INA_SAMPLE | MODULE_SAMPLE | FAN_TACH_SAMPLE | SETTINGS);
+        if classic && (telemetry || op == FAN_DUTY) {
+            return Err("this diagnostic operation requires CAN FD".into());
         }
         let compact = CanDataFrame::new(StandardId::new(REQUEST_ID).unwrap(), &data[..8]).unwrap();
         for _ in 0..=options.retries {
@@ -381,27 +539,7 @@ mod linux {
                             bytes[10]
                         )));
                     }
-                    let names: &[&str] = if op == INA_SAMPLE {
-                        &[
-                            "bus_mV",
-                            "shunt_uV",
-                            "current_mA",
-                            "power_mW",
-                            "die_centiC",
-                            "flags",
-                        ]
-                    } else {
-                        &["input_uV", "output_uV", "port1_uA", "port2_uA"]
-                    };
-                    let mut result = serde_json::json!({"operation":name});
-                    if !backplane {
-                        result["pd_enable"] = (bytes[11] != 0).into();
-                    }
-                    for (key, chunk) in names.iter().zip(bytes[12..].chunks_exact(4)) {
-                        result[*key] = i32::from_le_bytes(chunk.try_into().unwrap()).into();
-                    }
-                    println!("{result}");
-                    return Ok(());
+                    return Ok(telemetry_fields(name, op, bytes, backplane));
                 }
                 let bytes: [u8; 16] = match reply {
                     CanAnyFrame::Normal(f) if classic => {
@@ -431,30 +569,8 @@ mod linux {
                     };
                     return Err(CliError::NodeRejected(format!("{name}: {reason}")));
                 }
-                let mut result = serde_json::json!({"operation":name,"pd_enable":bytes[11]!=0});
-                match op {
-                    IDENTITY => {
-                        result["chip_version"] = bytes[12].into();
-                        result["system_max_power_W"] = bytes[13].into();
-                    }
-                    MODULE_STATUS => {
-                        result["protocol"] = bytes[12].into();
-                        result["pd_revision_code"] = bytes[13].into();
-                        result["port_1_online"] = (bytes[14] != 0).into();
-                        result["buck_enabled"] = (bytes[15] != 0).into();
-                    }
-                    PDO_SETTINGS | PDO_100W | PDO_100W_UNMARKED => {
-                        result["registers_122_125_12a_12b"] = serde_json::json!(&bytes[12..16]);
-                        result["emarker_policy"] = (bytes[12] & 2 != 0).into();
-                        result["automatic_fixed_current"] = (bytes[13] & 128 != 0).into();
-                        result["manual_20v_mA"] =
-                            (((u32::from(bytes[14]) << 2) | u32::from(bytes[15] >> 6)) * 10).into();
-                    }
-                    FIVE_VOLTS | RESTORE => result["voltage_options"] = bytes[12].into(),
-                    _ => {}
-                }
-                println!("{result}");
-                return Ok(());
+                let result = crate::monitor_json::short_response(name, op, &bytes);
+                return Ok(result);
             }
         }
         Err(CliError::Timeout(format!(
@@ -464,7 +580,11 @@ mod linux {
     }
 
     fn monitor(options: &Options, arguments: &[String]) -> CliResult<()> {
-        let count = match arguments {
+        let [flag, format, rest @ ..] = arguments else {
+            return Err("missing monitor format".into());
+        };
+        debug_assert_eq!(flag, "--format");
+        let count = match rest {
             [] => None,
             [flag, value] if flag == "--count" => {
                 Some(value.parse::<usize>().map_err(|_| "invalid count")?)
@@ -472,6 +592,9 @@ mod linux {
             _ => return Err("monitor accepts only --count N after global options".into()),
         };
         let socket = open(options)?;
+        if format == "jsonl" {
+            return crate::monitor_json::stream(&socket, &options.interface, count);
+        }
         let mut displayed = 0;
         loop {
             let frame = read_fd(&socket, &options.interface)?;
@@ -487,8 +610,11 @@ mod linux {
                     );
                     println!(
                         "node={} sensor={:?} id={:016x} seq={} status={:?} temperature={value}",
-                        t.node, reading.sensor.source, reading.sensor.identifier,
-                        reading.sequence, reading.status
+                        t.node,
+                        reading.sensor.source,
+                        reading.sensor.identifier,
+                        reading.sequence,
+                        reading.status
                     );
                 } else {
                     println!(
@@ -504,7 +630,10 @@ mod linux {
         }
     }
 
-    fn scan(options: &Options, filter: Option<NodeId>) -> CliResult<()> {
+    fn discover(
+        options: &Options,
+        filter: Option<NodeId>,
+    ) -> CliResult<BTreeMap<NodeUid, DiscoveryInfo>> {
         let socket = open(options)?;
         let nonce = options.request_id.0;
         let request =
@@ -531,7 +660,11 @@ mod linux {
         if found.is_empty() {
             return Err(CliError::Timeout("no matching nodes replied".into()));
         }
-        for info in found.values() {
+        Ok(found)
+    }
+
+    fn scan(options: &Options, filter: Option<NodeId>) -> CliResult<()> {
+        for info in discover(options, filter)?.values() {
             print_discovery(info, options.json);
         }
         Ok(())
@@ -799,9 +932,15 @@ mod linux {
                 let Ok(response) = decode_command_response(id, payload) else {
                     continue;
                 };
-                if response.requester == options.requester
+                if (node == BROADCAST_NODE || response.node == node)
+                    && response.requester == options.requester
                     && response.request_id == options.request_id
                     && response.request_opcode == command.opcode()
+                    && response.request_target
+                        == match command {
+                            ControlCommand::SetFan { fan, .. } => fan.get(),
+                            _ => pdcan_protocol::NODE_TARGET,
+                        }
                 {
                     println!("response={:?} detail={}", response.result, response.detail);
                     return if response.result == pdcan_protocol::CommandResult::Ok {

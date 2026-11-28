@@ -1,0 +1,630 @@
+//! Rev A CONFIG partition: two copy-on-write pages, a sticky emergency page,
+//! and one reserved page. All offsets below are partition-relative.
+use crate::config_record::{self as codec, Payload, RECORD_BYTES, Record, RecordKind};
+use embedded_storage::nor_flash::NorFlash;
+use pdcan_protocol::{CommandResult as Error, ControlCommand, ControlRequest};
+use pdcan_types::{CarrierPolicy, PdLimits};
+
+pub const OFFSET: u32 = 0x3e000;
+pub const SIZE: u32 = 8192;
+const PAGE: u32 = 2048;
+const LATCH: u32 = PAGE * 2;
+const WORD: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Settings {
+    Carrier(CarrierPolicy),
+    Fans([u8; 2]),
+}
+
+impl Settings {
+    pub const CARRIER: Self = Self::Carrier(CarrierPolicy::SW3538_SAFE_DISABLED);
+    pub const FANS: Self = Self::Fans([100; 2]);
+
+    fn record(self, generation: u32) -> Record {
+        let (kind, payload) = match self {
+            Self::Carrier(p) => {
+                let limits = p.pd_limits.expect("validated SW3538 policy");
+                let mut bytes = [0; 14];
+                bytes[0] = 1; // settings payload version
+                bytes[1] = u8::from(p.enabled);
+                for (dst, n) in bytes[2..].as_chunks_mut::<4>().0.iter_mut().zip([
+                    limits.max_voltage_mv,
+                    limits.max_current_ma,
+                    limits.max_power_mw,
+                ]) {
+                    dst.copy_from_slice(&n.to_le_bytes());
+                }
+                (
+                    RecordKind::CarrierConfiguration,
+                    Payload::new(&bytes).unwrap(),
+                )
+            }
+            Self::Fans([a, b]) => (
+                RecordKind::BackplaneConfiguration,
+                Payload::new(&[1, a, b]).unwrap(),
+            ),
+        };
+        Record {
+            kind,
+            generation,
+            payload,
+        }
+    }
+
+    fn decode(self, record: Record) -> Result<Self, Error> {
+        let bytes = record.payload.as_bytes();
+        match (self, record.kind, bytes) {
+            (Self::Fans(_), RecordKind::BackplaneConfiguration, [1, a, b])
+                if *a <= 100 && *b <= 100 =>
+            {
+                Ok(Self::Fans([*a, *b]))
+            }
+            (Self::Carrier(_), RecordKind::CarrierConfiguration, [1, enabled, rest @ ..])
+                if rest.len() == 12 && *enabled <= 1 =>
+            {
+                let word = |i| u32::from_le_bytes(rest[i..i + 4].try_into().unwrap());
+                let limits = PdLimits {
+                    max_voltage_mv: word(0),
+                    max_current_ma: word(4),
+                    max_power_mw: word(8),
+                };
+                let enabled = *enabled == 1;
+                limits
+                    .validate_sw3538(PdLimits::SW3538_SAFE_MAX, enabled)
+                    .map_err(|_| Error::Storage)?;
+                Ok(Self::Carrier(CarrierPolicy {
+                    enabled,
+                    pd_limits: Some(limits),
+                }))
+            }
+            _ => Err(Error::Storage),
+        }
+    }
+}
+
+pub struct Store<F> {
+    flash: F,
+    current: Settings,
+    slot: Option<(u32, u32)>,
+    latched: bool,
+    healthy: bool,
+}
+
+impl<F: NorFlash> Store<F> {
+    pub fn open(flash: F, defaults: Settings) -> Self {
+        let mut s = Self {
+            flash,
+            current: defaults,
+            slot: None,
+            latched: true,
+            healthy: false,
+        };
+        s.healthy = s.load().is_ok();
+        s
+    }
+
+    fn load(&mut self) -> Result<(), Error> {
+        if self.flash.capacity() != SIZE as usize
+            || F::ERASE_SIZE != PAGE as usize
+            || F::WRITE_SIZE != WORD
+        {
+            return Err(Error::Storage);
+        }
+        let mut dirty = false;
+        for address in [0, PAGE] {
+            let mut bytes = [0; RECORD_BYTES];
+            self.flash
+                .read(address, &mut bytes)
+                .map_err(|_| Error::Storage)?;
+            if bytes == [0xff; RECORD_BYTES] {
+                continue;
+            }
+            dirty = true;
+            let record = match codec::decode(&bytes) {
+                Ok(r) => r,
+                Err(codec::DecodeError::Uncommitted) => continue,
+                Err(_) => return Err(Error::Storage),
+            };
+            let settings = self.current.decode(record)?;
+            if self
+                .slot
+                .is_none_or(|(_, g)| codec::generation_is_newer(record.generation, g))
+            {
+                self.current = settings;
+                self.slot = Some((address, record.generation));
+            }
+        }
+        let mut marker = [0; WORD];
+        self.flash
+            .read(LATCH, &mut marker)
+            .map_err(|_| Error::Storage)?;
+        self.latched = marker != [0xff; WORD];
+        if dirty && self.slot.is_none() {
+            return Err(Error::Storage);
+        }
+        Ok(())
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.current
+    }
+    pub fn inhibited(&self) -> bool {
+        !self.healthy || self.latched
+    }
+    pub fn healthy(&self) -> bool {
+        self.healthy
+    }
+
+    pub fn readback(&self, request: &[u8]) -> Option<[u8; 48]> {
+        if request.len() != 16
+            || request[..2]
+                != [
+                    pdcan_protocol::diag::VERSION,
+                    pdcan_protocol::diag::SETTINGS,
+                ]
+            || request[10..] != [0; 6]
+        {
+            return None;
+        }
+        let mut out = [0; 48];
+        out[..10].copy_from_slice(&request[..10]);
+        out[10] = if self.healthy {
+            0
+        } else {
+            Error::Storage as u8
+        };
+        out[11] = u8::from(self.latched);
+        out[12..16].copy_from_slice(&self.slot.map_or(0, |(_, g)| g).to_le_bytes());
+        let record = self.current.record(0);
+        let payload = record.payload.as_bytes();
+        out[16..16 + payload.len()].copy_from_slice(payload);
+        Some(out)
+    }
+
+    fn save(&mut self, next: Settings) -> Result<(), Error> {
+        if !self.healthy {
+            return Err(Error::Storage);
+        }
+        if self.current == next {
+            return Ok(());
+        }
+        let (address, generation) = self
+            .slot
+            .map_or((0, 1), |(last, g)| (PAGE - last, g.wrapping_add(1)));
+        let bytes = codec::encode(next.record(generation));
+        // The final CRC-covered padding and commit tag share one STM32 doubleword.
+        let end = RECORD_BYTES - WORD;
+        self.healthy = false;
+        self.flash
+            .erase(address, address + PAGE)
+            .map_err(|_| Error::Storage)?;
+        self.flash
+            .write(address, &bytes[..end])
+            .map_err(|_| Error::Storage)?;
+        self.flash
+            .write(
+                address + u32::try_from(end).expect("record fits one flash page"),
+                &bytes[end..],
+            )
+            .map_err(|_| Error::Storage)?;
+        let mut check = [0; RECORD_BYTES];
+        self.flash
+            .read(address, &mut check)
+            .map_err(|_| Error::Storage)?;
+        if check != bytes {
+            return Err(Error::VerifyFailed);
+        }
+        self.current = next;
+        self.slot = Some((address, generation));
+        self.healthy = true;
+        Ok(())
+    }
+
+    /// Caller must impose the safe hardware state before emergency persistence.
+    pub fn command(&mut self, command: ControlCommand) -> Result<(), Error> {
+        if command == ControlCommand::EmergencyDisable {
+            // Even after a failed settings write, attempt the independent emergency marker.
+            let was_healthy = self.healthy;
+            self.latched = true;
+            self.healthy = false;
+            if self.flash.capacity() != SIZE as usize || F::WRITE_SIZE != WORD {
+                return Err(Error::Storage);
+            }
+            let mut marker = [0xff; WORD];
+            self.flash
+                .read(LATCH, &mut marker)
+                .map_err(|_| Error::Storage)?;
+            if marker == [0xff; WORD] {
+                self.flash
+                    .write(LATCH, &[0; WORD])
+                    .map_err(|_| Error::Storage)?;
+                self.flash
+                    .read(LATCH, &mut marker)
+                    .map_err(|_| Error::Storage)?;
+                if marker != [0; WORD] {
+                    return Err(Error::VerifyFailed);
+                }
+            }
+            self.healthy = was_healthy;
+            return if self.healthy {
+                Ok(())
+            } else {
+                Err(Error::Storage)
+            };
+        }
+        if !self.healthy {
+            return Err(Error::Storage);
+        }
+        match command {
+            ControlCommand::AcknowledgeEmergency => {
+                if !self.latched {
+                    return Ok(());
+                }
+                self.save(match self.current {
+                    Settings::Carrier(mut p) => {
+                        p.enabled = false;
+                        Settings::Carrier(p)
+                    }
+                    Settings::Fans(_) => Settings::FANS,
+                })?;
+                self.healthy = false;
+                self.flash
+                    .erase(LATCH, LATCH + PAGE)
+                    .map_err(|_| Error::Storage)?;
+                let mut check = [0; WORD];
+                self.flash
+                    .read(LATCH, &mut check)
+                    .map_err(|_| Error::Storage)?;
+                if check != [0xff; WORD] {
+                    return Err(Error::VerifyFailed);
+                }
+                self.latched = false;
+                self.healthy = true;
+                Ok(())
+            }
+            ControlCommand::SetCarrierPolicy(mut p) => {
+                let Settings::Carrier(old) = self.current else {
+                    return Err(Error::Unsupported);
+                };
+                if self.latched && p.enabled {
+                    return Err(Error::EmergencyLatched);
+                }
+                p.pd_limits = p.pd_limits.or(old.pd_limits);
+                p.pd_limits
+                    .ok_or(Error::InvalidArgument)?
+                    .validate_sw3538(PdLimits::SW3538_SAFE_MAX, p.enabled)
+                    .map_err(|_| Error::InvalidArgument)?;
+                self.save(Settings::Carrier(p))
+            }
+            ControlCommand::SetFan { fan, config } => {
+                let Settings::Fans(mut fans) = self.current else {
+                    return Err(Error::Unsupported);
+                };
+                if self.latched {
+                    return Err(Error::EmergencyLatched);
+                }
+                config.validate().map_err(|_| Error::InvalidArgument)?;
+                fans[usize::from(fan.get())] = config.duty_percent;
+                self.save(Settings::Fans(fans))
+            }
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
+/// Deduplicate recent host retries, including late retries that straddle an emergency.
+#[derive(Default)]
+pub struct RecentCommands {
+    slots: [Option<(ControlRequest, Result<(), Error>)>; 8],
+    next: usize,
+}
+impl RecentCommands {
+    pub fn lookup(&self, req: ControlRequest) -> Option<Result<(), Error>> {
+        // Even a reused request ID must be able to put the hardware in its safe state.
+        if req.command == ControlCommand::EmergencyDisable {
+            return None;
+        }
+        self.slots
+            .iter()
+            .flatten()
+            .find(|(old, _)| old.requester == req.requester && old.request_id == req.request_id)
+            .map(|(old, result)| {
+                if *old == req {
+                    *result
+                } else {
+                    Err(Error::InvalidArgument)
+                }
+            })
+    }
+    pub fn remember(&mut self, req: ControlRequest, result: Result<(), Error>) {
+        if let Some(entry) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|(old, _)| old.requester == req.requester && old.request_id == req.request_id)
+        {
+            *entry = (req, result);
+            return;
+        }
+        self.slots[self.next] = Some((req, result));
+        self.next = (self.next + 1) % self.slots.len();
+    }
+}
+pub fn reply(
+    node: u8,
+    req: ControlRequest,
+    result: Result<(), Error>,
+) -> pdcan_protocol::WireFrame {
+    pdcan_protocol::encode_command_response(pdcan_protocol::CommandResponse {
+        node,
+        requester: req.requester,
+        request_id: req.request_id,
+        request_opcode: req.command.opcode(),
+        request_target: match req.command {
+            ControlCommand::SetFan { fan, .. } => fan.get(),
+            _ => pdcan_protocol::NODE_TARGET,
+        },
+        result: result.err().unwrap_or(Error::Ok),
+        detail: 0,
+    })
+    .expect("decoded request on an operational node")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embedded_storage::nor_flash::{ErrorType, NorFlashErrorKind, ReadNorFlash};
+    use pdcan_types::{FanConfig, FanId};
+
+    #[derive(Clone)]
+    struct Flash {
+        bytes: std::vec::Vec<u8>,
+        mutations: usize,
+        fail_at: Option<usize>,
+        fail_read: bool,
+    }
+    impl Default for Flash {
+        fn default() -> Self {
+            Self {
+                bytes: std::vec![0xff;SIZE as usize],
+                mutations: 0,
+                fail_at: None,
+                fail_read: false,
+            }
+        }
+    }
+    impl Flash {
+        fn modify(&mut self) -> Result<(), NorFlashErrorKind> {
+            if self.fail_at == Some(self.mutations) {
+                return Err(NorFlashErrorKind::Other);
+            }
+            self.mutations += 1;
+            Ok(())
+        }
+    }
+    impl ErrorType for Flash {
+        type Error = NorFlashErrorKind;
+    }
+    impl ReadNorFlash for Flash {
+        const READ_SIZE: usize = 1;
+        fn read(&mut self, o: u32, buf: &mut [u8]) -> Result<(), Self::Error> {
+            if self.fail_read {
+                return Err(NorFlashErrorKind::Other);
+            }
+            buf.copy_from_slice(&self.bytes[o as usize..][..buf.len()]);
+            Ok(())
+        }
+        fn capacity(&self) -> usize {
+            self.bytes.len()
+        }
+    }
+    impl NorFlash for Flash {
+        const WRITE_SIZE: usize = 8;
+        const ERASE_SIZE: usize = 2048;
+        fn write(&mut self, o: u32, buf: &[u8]) -> Result<(), Self::Error> {
+            assert_eq!(o % 8, 0);
+            assert_eq!(buf.len() % 8, 0);
+            for (i, word) in buf.as_chunks::<8>().0.iter().enumerate() {
+                self.modify()?;
+                let dest = &mut self.bytes[o as usize + 8 * i..][..8];
+                assert_eq!(dest, [0xff; 8]);
+                dest.copy_from_slice(word);
+            }
+            Ok(())
+        }
+        fn erase(&mut self, o: u32, end: u32) -> Result<(), Self::Error> {
+            assert_eq!(o % PAGE, 0);
+            assert_eq!(end - o, PAGE);
+            self.modify()?;
+            self.bytes[o as usize..end as usize].fill(0xff);
+            Ok(())
+        }
+    }
+    fn fan(channel: u8, percent: u8) -> ControlCommand {
+        ControlCommand::SetFan {
+            fan: FanId::new(channel).unwrap(),
+            config: FanConfig {
+                duty_percent: percent,
+            },
+        }
+    }
+    fn limited() -> CarrierPolicy {
+        CarrierPolicy {
+            enabled: true,
+            pd_limits: Some(PdLimits {
+                max_voltage_mv: 9000,
+                max_current_ma: 2500,
+                max_power_mw: 18000,
+            }),
+        }
+    }
+    #[test]
+    fn late_retry_cannot_reapply_enable_after_emergency() {
+        let mut recent = RecentCommands::default();
+        let enable = ControlRequest {
+            node: 1,
+            requester: pdcan_types::RequesterId::PDCAN_DEFAULT,
+            request_id: pdcan_types::RequestId(7),
+            command: ControlCommand::SetCarrierPolicy(limited()),
+        };
+        let emergency = ControlRequest {
+            request_id: pdcan_types::RequestId(8),
+            command: ControlCommand::EmergencyDisable,
+            ..enable
+        };
+        let mut store = Store::open(Flash::default(), Settings::CARRIER);
+        for r in [enable, emergency, enable] {
+            if recent.lookup(r).is_none() {
+                let result = store.command(r.command);
+                assert!(result.is_ok());
+                recent.remember(r, result);
+            }
+        }
+        assert!(store.inhibited());
+        assert_eq!(recent.lookup(emergency), None);
+        assert_eq!(
+            recent.lookup(ControlRequest {
+                command: ControlCommand::EmergencyDisable,
+                ..enable
+            }),
+            None
+        );
+        assert_eq!(
+            recent.lookup(ControlRequest {
+                command: ControlCommand::AcknowledgeEmergency,
+                ..enable
+            }),
+            Some(Err(Error::InvalidArgument))
+        );
+    }
+
+    #[test]
+    fn independent_duties_survive_reboot_and_retries_do_not_wear_flash() {
+        let mut s = Store::open(Flash::default(), Settings::FANS);
+        assert!(s.healthy() && !s.inhibited());
+        s.command(fan(0, 65)).unwrap();
+        s.command(fan(1, 85)).unwrap();
+        let count = s.flash.mutations;
+        s.command(fan(1, 85)).unwrap();
+        assert_eq!(count, s.flash.mutations);
+        let mut reboot = Store::open(s.flash, Settings::FANS);
+        assert_eq!(reboot.settings(), Settings::Fans([65, 85]));
+        reboot.command(ControlCommand::EmergencyDisable).unwrap();
+        let mut reboot = Store::open(reboot.flash, Settings::FANS);
+        assert!(reboot.inhibited());
+        assert_eq!(reboot.command(fan(0, 0)), Err(Error::EmergencyLatched));
+        reboot
+            .command(ControlCommand::AcknowledgeEmergency)
+            .unwrap();
+        assert_eq!(
+            Store::open(reboot.flash, Settings::FANS).settings(),
+            Settings::FANS
+        );
+    }
+    #[test]
+    fn interruption_at_each_program_unit_preserves_previous_committed_policy() {
+        let mut s = Store::open(Flash::default(), Settings::FANS);
+        s.command(fan(0, 70)).unwrap();
+        let start = s.flash.mutations;
+        for cut in 0..=13 {
+            let mut f = s.flash.clone();
+            f.fail_at = Some(start + cut);
+            let mut s = Store::open(f, Settings::FANS);
+            let ok = s.command(fan(0, 80)).is_ok();
+            assert_eq!(ok, cut == 13);
+            let recovered = Store::open(s.flash, Settings::FANS);
+            assert!(recovered.healthy());
+            assert_eq!(
+                recovered.settings(),
+                Settings::Fans([if ok { 80 } else { 70 }, 100])
+            );
+        }
+    }
+    #[test]
+    fn interrupted_emergency_clear_never_restores_enable() {
+        let mut s = Store::open(Flash::default(), Settings::CARRIER);
+        s.command(ControlCommand::SetCarrierPolicy(limited()))
+            .unwrap();
+        s.command(ControlCommand::EmergencyDisable).unwrap();
+        for cut in 0..=14 {
+            let mut f = s.flash.clone();
+            f.fail_at = Some(f.mutations + cut);
+            let mut recovered = Store::open(f, Settings::CARRIER);
+            assert!(recovered.inhibited());
+            let cleared = recovered
+                .command(ControlCommand::AcknowledgeEmergency)
+                .is_ok();
+            assert_eq!(cleared, cut == 14);
+            let mut reboot = Store::open(recovered.flash, Settings::CARRIER);
+            assert_eq!(reboot.inhibited(), !cleared);
+            if cleared {
+                assert_eq!(
+                    reboot.settings(),
+                    Settings::Carrier(CarrierPolicy {
+                        enabled: false,
+                        ..limited()
+                    })
+                );
+            } else {
+                assert_eq!(
+                    reboot.command(ControlCommand::SetCarrierPolicy(limited())),
+                    Err(Error::EmergencyLatched)
+                );
+            }
+        }
+    }
+    #[test]
+    fn corrupt_wrong_role_and_unreadable_config_inhibit() {
+        let mut s = Store::open(Flash::default(), Settings::CARRIER);
+        s.command(ControlCommand::SetCarrierPolicy(limited()))
+            .unwrap();
+        assert!(!Store::open(s.flash.clone(), Settings::FANS).healthy());
+        s.flash.bytes[12] ^= 0x80;
+        let mut bad = Store::open(s.flash, Settings::CARRIER);
+        assert!(bad.inhibited() && !bad.healthy());
+        assert_eq!(
+            bad.command(ControlCommand::AcknowledgeEmergency),
+            Err(Error::Storage)
+        );
+        let f = Flash {
+            fail_read: true,
+            ..Flash::default()
+        };
+        assert!(Store::open(f, Settings::CARRIER).inhibited());
+        let mut torn = Flash::default();
+        torn.bytes[0] = 0x50;
+        assert!(!Store::open(torn, Settings::CARRIER).healthy());
+    }
+    #[test]
+    fn invalid_limits_refused_and_enable_only_preserves_caps() {
+        let mut s = Store::open(Flash::default(), Settings::CARRIER);
+        let mut p = limited();
+        p.pd_limits.as_mut().unwrap().max_power_mw = 100_001;
+        assert_eq!(
+            s.command(ControlCommand::SetCarrierPolicy(p)),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(s.flash.mutations, 0);
+        s.command(ControlCommand::SetCarrierPolicy(limited()))
+            .unwrap();
+        s.command(ControlCommand::SetCarrierPolicy(CarrierPolicy {
+            enabled: false,
+            pd_limits: None,
+        }))
+        .unwrap();
+        assert_eq!(
+            s.settings(),
+            Settings::Carrier(CarrierPolicy {
+                enabled: false,
+                ..limited()
+            })
+        );
+        let mut req = [0; 16];
+        req[0] = 1;
+        req[1] = pdcan_protocol::diag::SETTINGS;
+        let r = s.readback(&req).unwrap();
+        assert_eq!(r[17], 0);
+        assert_eq!(u32::from_le_bytes(r[18..22].try_into().unwrap()), 9000);
+    }
+}

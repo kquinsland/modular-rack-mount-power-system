@@ -147,7 +147,7 @@ impl FixedPdoPlan {
     pub fn from_policy(policy: CarrierPolicy) -> Result<Self, PolicyError> {
         let limits = policy.pd_limits.ok_or(PolicyError::PdLimitsRequired)?;
         limits
-            .validate_for(PdLimits::SW3538_SAFE_MAX)
+            .validate_sw3538(PdLimits::SW3538_SAFE_MAX, policy.enabled)
             .map_err(PolicyError::Limits)?;
         if !policy.enabled {
             return Ok(Self {
@@ -162,42 +162,54 @@ impl FixedPdoPlan {
         }
 
         let current_for = |voltage_mv: u32| {
+            if voltage_mv > limits.max_voltage_mv {
+                return 0;
+            }
             let power_limited_ma = limits.max_power_mw.saturating_mul(1_000) / voltage_mv;
             let current_ma = limits.max_current_ma.min(power_limited_ma);
             u16::try_from(current_ma / 10)
                 .unwrap_or(u16::MAX)
                 .min(0x03FF)
         };
-        let enabled = |voltage_mv| limits.max_voltage_mv >= voltage_mv;
-
+        let [v9, v12, v15, v20] = [9_000, 12_000, 15_000, 20_000].map(current_for);
         Ok(Self {
             pd_enabled: true,
-            enabled_voltage_bits: u8::from(enabled(9_000))
-                | (u8::from(enabled(12_000)) << 1)
-                | (u8::from(enabled(15_000)) << 2)
-                | (u8::from(enabled(20_000)) << 3),
+            enabled_voltage_bits: u8::from(v9 != 0)
+                | (u8::from(v12 != 0) << 1)
+                | (u8::from(v15 != 0) << 2)
+                | (u8::from(v20 != 0) << 3),
             current_5v_10ma: current_for(5_000),
-            current_9v_10ma: if enabled(9_000) {
-                current_for(9_000)
-            } else {
-                0
-            },
-            current_12v_10ma: if enabled(12_000) {
-                current_for(12_000)
-            } else {
-                0
-            },
-            current_15v_10ma: if enabled(15_000) {
-                current_for(15_000)
-            } else {
-                0
-            },
-            current_20v_10ma: if enabled(20_000) {
-                current_for(20_000)
-            } else {
-                0
-            },
+            current_9v_10ma: v9,
+            current_12v_10ma: v12,
+            current_15v_10ma: v15,
+            current_20v_10ma: v20,
         })
+    }
+
+    fn current_registers(self) -> [(u16, u8); 6] {
+        [
+            (
+                register::PD_5V_CURRENT_HIGH,
+                (self.current_5v_10ma >> 2).to_le_bytes()[0],
+            ),
+            (
+                register::PD_9V_CURRENT_HIGH,
+                (self.current_9v_10ma >> 2).to_le_bytes()[0],
+            ),
+            (
+                register::PD_12V_CURRENT_HIGH,
+                (self.current_12v_10ma >> 2).to_le_bytes()[0],
+            ),
+            (
+                register::PD_15V_CURRENT_HIGH,
+                (self.current_15v_10ma >> 2).to_le_bytes()[0],
+            ),
+            (
+                register::PD_20V_CURRENT_HIGH,
+                (self.current_20v_10ma >> 2).to_le_bytes()[0],
+            ),
+            (register::PD_FIXED_CURRENT_LOW, self.fixed_current_low()),
+        ]
     }
 
     pub const fn fixed_current_low(self) -> u8 {
@@ -234,7 +246,7 @@ pub enum PolicyError {
 pub fn validate_v1_policy(policy: CarrierPolicy) -> Result<CarrierPolicy, PolicyError> {
     let limits = policy.pd_limits.ok_or(PolicyError::PdLimitsRequired)?;
     limits
-        .validate_for(PdLimits::SW3538_SAFE_MAX)
+        .validate_sw3538(PdLimits::SW3538_SAFE_MAX, policy.enabled)
         .map(|_| policy)
         .map_err(PolicyError::Limits)
 }
@@ -248,7 +260,75 @@ pub struct Sw3538 {
     bank: Bank,
 }
 
+/// Writable fields used by the diagnostic port commands. Restore PD enable
+/// last and exclude volatile status/ADC registers. Preserve reserved bits.
+const POLICY_FIELDS: [(u16, u8); 14] = [
+    (0x11, 0x02),
+    (0x116, 0x80),
+    (0x10f, 0x20),
+    (0x115, 0x08),
+    (0x122, 0x02),
+    (0x124, 0xff),
+    (0x125, 0xf3),
+    (0x126, 0xff),
+    (0x127, 0xff),
+    (0x128, 0xff),
+    (0x129, 0xff),
+    (0x12a, 0xff),
+    (0x12b, 0xff),
+    (0x122, 0x01),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LivePortPolicy([u8; POLICY_FIELDS.len()]);
+
+impl LivePortPolicy {
+    pub fn permits_advertisement(&self) -> bool {
+        self.0[0] == 0 && self.0[POLICY_FIELDS.len() - 1] != 0
+    }
+}
+
 impl Sw3538 {
+    pub async fn live_policy<B: I2c>(
+        &mut self,
+        bus: &mut B,
+    ) -> Result<LivePortPolicy, Error<B::Error>> {
+        let mut policy = LivePortPolicy([0; POLICY_FIELDS.len()]);
+        for (value, (reg, mask)) in policy.0.iter_mut().zip(POLICY_FIELDS) {
+            *value = self.read_register(bus, reg).await? & mask;
+        }
+        self.return_to_base_bank(bus).await?;
+        Ok(policy)
+    }
+
+    pub async fn restore_live_policy<B: I2c>(
+        &mut self,
+        bus: &mut B,
+        policy: LivePortPolicy,
+    ) -> Result<(), Error<B::Error>> {
+        self.modify_protected(bus, register::PD_CONTROL, 1, 0)
+            .await?;
+        for ((reg, mask), value) in POLICY_FIELDS.into_iter().zip(policy.0) {
+            self.modify_protected(bus, reg, mask, value).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn service_port_irq<B: I2c>(&mut self, bus: &mut B) -> Result<(), Error<B::Error>> {
+        if self.read_register(bus, register::PORT_CONTROL).await? & 0x80 == 0 {
+            self.modify_protected(bus, register::PORT_CONTROL, 0x80, 0x80)
+                .await?;
+        }
+        if self.read_register(bus, 0x28).await? & 7 != 7 {
+            self.modify_protected(bus, 0x28, 7, 7).await?;
+        }
+        let pending = self.read_register(bus, 0x20).await? & 7;
+        if pending != 0 {
+            self.write_protected(bus, 0x20, pending).await?;
+        }
+        Ok(())
+    }
+
     pub const fn assuming_base_bank(address: u8) -> Self {
         Self {
             address,
@@ -262,6 +342,47 @@ impl Sw3538 {
 
     pub fn assume_base_bank(&mut self) {
         self.bank = Bank::Base;
+    }
+
+    /// Recover an inherited MOD1 without writing to an ambiguous bank. `RG108_3`
+    /// v1.2 reserves 0x16[7:1] and 0x18[3:2,0] as zero in the base bank.
+    /// Their extended aliases have distinct reserved-bit values independent of
+    /// the configured PDOs. Reject unexpected signatures before any write.
+    pub async fn synchronize_retained_bank<B: I2c>(
+        &mut self,
+        bus: &mut B,
+    ) -> Result<(), Error<B::Error>> {
+        self.bank = Bank::Unknown;
+        for attempt in 0..2 {
+            let mut control = [0];
+            let mut adc = [0];
+            bus.write_read(self.address, &[0x16], &mut control)
+                .await
+                .map_err(Error::Bus)?;
+            bus.write_read(self.address, &[0x18], &mut adc)
+                .await
+                .map_err(Error::Bus)?;
+            if control[0] & 0xfe == 0 && adc[0] & 0x0d == 0 {
+                self.bank = Bank::Base;
+                return Ok(());
+            }
+            if attempt != 0 || control[0] & 0x60 != 0x60 || adc[0] & 0x3f != 0x3f {
+                break;
+            }
+            self.write_wire(bus, register::RETURN_TO_BASE_BANK.to_le_bytes()[0], 0)
+                .await?;
+        }
+        Err(Error::BankStateUnknown)
+    }
+
+    #[cfg(feature = "recovery-observer")]
+    pub async fn record_boot_bank_witnesses<B: I2c>(
+        &mut self,
+        bus: &mut B,
+    ) -> Result<(), Error<B::Error>> {
+        self.read_register(bus, 0x24).await?;
+        self.voltage_options(bus).await?;
+        Ok(())
     }
 
     pub async fn read_identity<B: I2c>(
@@ -294,7 +415,7 @@ impl Sw3538 {
         })
     }
 
-    /// RG108_3_v1.2 sections 2.14, 2.17 and 2.23: VIN sampling defaults off.
+    /// `RG108_3_v1.2` sections 2.14, 2.17 and 2.23: VIN sampling defaults off.
     pub async fn enable_input_voltage_adc<B: I2c>(
         &mut self,
         bus: &mut B,
@@ -361,44 +482,109 @@ impl Sw3538 {
             current_control,
         )
         .await?;
-        self.write_protected(
-            bus,
-            register::PD_5V_CURRENT_HIGH,
-            (plan.current_5v_10ma >> 2).to_le_bytes()[0],
-        )
-        .await?;
-        self.write_protected(
-            bus,
-            register::PD_9V_CURRENT_HIGH,
-            (plan.current_9v_10ma >> 2).to_le_bytes()[0],
-        )
-        .await?;
-        self.write_protected(
-            bus,
-            register::PD_12V_CURRENT_HIGH,
-            (plan.current_12v_10ma >> 2).to_le_bytes()[0],
-        )
-        .await?;
-        self.write_protected(
-            bus,
-            register::PD_15V_CURRENT_HIGH,
-            (plan.current_15v_10ma >> 2).to_le_bytes()[0],
-        )
-        .await?;
-        self.write_protected(
-            bus,
-            register::PD_20V_CURRENT_HIGH,
-            (plan.current_20v_10ma >> 2).to_le_bytes()[0],
-        )
-        .await?;
-        self.write_protected(
-            bus,
-            register::PD_FIXED_CURRENT_LOW,
-            plan.fixed_current_low(),
-        )
-        .await?;
+        for (reg, value) in plan.current_registers() {
+            self.write_protected(bus, reg, value).await?;
+        }
         self.modify_protected(bus, register::PD_CONTROL, 0x01, u8::from(plan.pd_enabled))
             .await
+    }
+
+    /// Check the programmed fixed-PDO fields and that cable-marker policy is enabled.
+    pub async fn verify_fixed_pdo_plan<B: I2c>(
+        &mut self,
+        bus: &mut B,
+        plan: FixedPdoPlan,
+    ) -> Result<bool, Error<B::Error>> {
+        let pd = self.read_register(bus, register::PD_CONTROL).await?;
+        let options = self.read_register(bus, register::PD_VOLTAGE_ENABLE).await?;
+        let mode = self
+            .read_register(bus, register::PD_FIXED_CURRENT_CONTROL)
+            .await?;
+        let mut matches = pd & 3 == (2 | u8::from(plan.pd_enabled))
+            && options == plan.enabled_voltage_bits
+            && mode & 0xf3 == (0x20 | (plan.current_5v_10ma.to_le_bytes()[0] & 3));
+        for (reg, expected) in plan.current_registers() {
+            matches &= self.read_register(bus, reg).await? == expected;
+        }
+        self.return_to_base_bank(bus).await?;
+        Ok(matches)
+    }
+
+    /// Port 1 CC undrive, DP/DM protocol enable, PD enable, and optional PDOs.
+    /// SW3538 register list, sections 2.11, 2.38, 2.45 and 2.46.
+    pub async fn port_controls<B: I2c>(&mut self, bus: &mut B) -> Result<[u8; 4], Error<B::Error>> {
+        let mut state = [0; 4];
+        for (value, (reg, mask)) in state.iter_mut().zip(Self::PORT_CONTROLS) {
+            *value = self.read_register(bus, reg).await? & mask;
+        }
+        self.return_to_base_bank(bus).await?;
+        Ok(state)
+    }
+
+    const PORT_CONTROLS: [(u16, u8); 4] = [
+        (register::PORT_CONTROL, 2),
+        (0x116, 0x80),
+        (register::PD_CONTROL, 1),
+        (register::PD_VOLTAGE_ENABLE, 0xff),
+    ];
+
+    pub async fn apply_port_controls<B: I2c>(
+        &mut self,
+        bus: &mut B,
+        desired: [u8; 4],
+    ) -> Result<(), Error<B::Error>> {
+        let previous = self.port_controls(bus).await?;
+        for ((reg, mask), (before, after)) in Self::PORT_CONTROLS
+            .into_iter()
+            .zip(previous.into_iter().zip(desired))
+        {
+            if before != after {
+                self.modify_protected(bus, reg, mask, after).await?;
+            }
+        }
+        if desired[0] == 0
+            && desired[2] != 0
+            && (previous[3] != desired[3] || previous[2] != desired[2])
+        {
+            self.send_source_capabilities(bus).await?;
+        }
+        Ok(())
+    }
+
+    /// SW3538 register list sections 2.5 and 2.37 (single Type-C port).
+    pub async fn typec_current_registers<B: I2c>(
+        &mut self,
+        bus: &mut B,
+    ) -> Result<[u8; 2], Error<B::Error>> {
+        let config = self.read_register(bus, 0x115).await?;
+        let limit = self.read_register(bus, 0x07).await?;
+        Ok([config, limit])
+    }
+
+    pub async fn set_typec_3a<B: I2c>(
+        &mut self,
+        bus: &mut B,
+        enabled: bool,
+    ) -> Result<(), Error<B::Error>> {
+        self.modify_protected(bus, 0x115, 8, u8::from(enabled) << 3)
+            .await
+    }
+
+    pub async fn usb_c_path<B: I2c>(
+        &mut self,
+        bus: &mut B,
+        ignore_no_load: bool,
+    ) -> Result<[u8; 3], Error<B::Error>> {
+        if ignore_no_load {
+            self.modify_protected(bus, 0x10f, 0x20, 0).await?;
+        }
+        let regs = [
+            self.read_register(bus, 0x114).await?,
+            self.read_register(bus, 0x0a).await?,
+            self.read_register(bus, 0x10f).await?,
+        ];
+        self.return_to_base_bank(bus).await?;
+        Ok(regs)
     }
 
     pub async fn set_cc_undriven<B: I2c>(
@@ -472,7 +658,7 @@ impl Sw3538 {
             .await
     }
 
-    async fn read_register<B: I2c>(
+    pub(crate) async fn read_register<B: I2c>(
         &mut self,
         bus: &mut B,
         register: u16,
@@ -486,15 +672,19 @@ impl Sw3538 {
             self.bank = Bank::Unknown;
             return Err(Error::Bus(error));
         }
+        #[cfg(feature = "recovery-observer")]
+        recovery_observer::read(register, value[0]);
         Ok(value[0])
     }
 
-    async fn write_protected<B: I2c>(
+    pub(crate) async fn write_protected<B: I2c>(
         &mut self,
         bus: &mut B,
         register: u16,
         value: u8,
     ) -> Result<(), Error<B::Error>> {
+        #[cfg(feature = "recovery-observer")]
+        recovery_observer::write_attempt(register);
         self.return_to_base_bank(bus).await?;
         for unlock in WRITE_ENABLE_SEQUENCE {
             self.write_wire(bus, register::I2C_ENABLE_AND_BANK.to_le_bytes()[0], unlock)
@@ -541,7 +731,10 @@ impl Sw3538 {
         }
     }
 
-    async fn return_to_base_bank<B: I2c>(&mut self, bus: &mut B) -> Result<(), Error<B::Error>> {
+    pub(crate) async fn return_to_base_bank<B: I2c>(
+        &mut self,
+        bus: &mut B,
+    ) -> Result<(), Error<B::Error>> {
         match self.bank {
             Bank::Base => Ok(()),
             Bank::Extended => {
@@ -565,6 +758,44 @@ impl Sw3538 {
             return Err(Error::Bus(error));
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "recovery-observer")]
+pub mod recovery_observer {
+    // Single I2C owner. This witness survives driver reconstruction but clears on MCU reset.
+    use core::sync::atomic::{AtomicU16, Ordering::Relaxed};
+    const EMPTY: u16 = u16::MAX;
+    static BASE: AtomicU16 = AtomicU16::new(EMPTY);
+    static EXT: AtomicU16 = AtomicU16::new(EMPTY);
+    static FIRST_WRITE: AtomicU16 = AtomicU16::new(EMPTY);
+
+    pub(super) fn read(reg: u16, value: u8) {
+        if FIRST_WRITE.load(Relaxed) != EMPTY {
+            return;
+        }
+        let slot = match reg {
+            0x24 => &BASE,
+            0x124 => &EXT,
+            _ => return,
+        };
+        if slot.load(Relaxed) == EMPTY {
+            slot.store(u16::from(value), Relaxed);
+        }
+    }
+
+    pub(super) fn write_attempt(reg: u16) {
+        if FIRST_WRITE.load(Relaxed) == EMPTY {
+            FIRST_WRITE.store(reg, Relaxed);
+        }
+    }
+
+    pub fn snapshot() -> [u16; 3] {
+        [
+            BASE.load(Relaxed),
+            EXT.load(Relaxed),
+            FIRST_WRITE.load(Relaxed),
+        ]
     }
 }
 
@@ -649,6 +880,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn retained_bank_recovery_verifies_base_before_exposing_registers() {
+        use Expected::{Write, WriteRead};
+        let read = |register, response| WriteRead { register, response };
+        let mut device = Sw3538::assuming_base_bank(DEVICE_ADDRESS);
+        let mut bus = FakeBus::new([
+            read(0x16, 0xff),
+            read(0x18, 0x7f),
+            Write(vec![0x80, 0]),
+            read(0x16, 1),
+            read(0x18, 0xe2),
+        ]);
+        block_on(device.synchronize_retained_bank(&mut bus)).unwrap();
+        assert_eq!(device.bank, Bank::Base);
+        bus.assert_done();
+
+        let mut ambiguous = FakeBus::new([read(0x16, 0xff), read(0x18, 0)]);
+        assert!(matches!(
+            block_on(device.synchronize_retained_bank(&mut ambiguous)),
+            Err(Error::BankStateUnknown)
+        ));
+        assert_eq!(device.bank, Bank::Unknown);
+        ambiguous.assert_done();
+
+        let mut base = FakeBus::new([read(0x16, 0), read(0x18, 0x40)]);
+        block_on(device.synchronize_retained_bank(&mut base)).unwrap();
+        base.assert_done();
+
+        let mut stuck = FakeBus::new([
+            read(0x16, 0xff),
+            read(0x18, 0x7f),
+            Write(vec![0x80, 0]),
+            read(0x16, 0xff),
+            read(0x18, 0x7f),
+        ]);
+        assert!(matches!(
+            block_on(device.synchronize_retained_bank(&mut stuck)),
+            Err(Error::BankStateUnknown)
+        ));
+        assert_eq!(device.bank, Bank::Unknown);
+        stuck.assert_done();
+    }
+
     fn unlock_steps() -> [Expected; 3] {
         [
             Expected::Write(vec![0x10, 0x20]),
@@ -731,6 +1005,67 @@ mod tests {
         assert_eq!(sample.unit, AdcUnit::Microvolts);
         assert_eq!(sample.value(), 0x234 * 6_000);
         bus.assert_done();
+    }
+
+    #[test]
+    fn fixed_offers_obey_encoding_boundaries_and_ceilings() {
+        for enabled in [true, false] {
+            for mv in [
+                4_999, 5_000, 5_001, 8_999, 9_000, 11_999, 12_000, 14_999, 15_000, 19_999, 20_000,
+            ] {
+                for ma in [1, 9, 10, 11, 2_500, 5_000] {
+                    for mw in [49, 50, 51, 89, 90, 119, 120, 150, 200, 18_000, 100_000] {
+                        let policy = CarrierPolicy {
+                            enabled,
+                            pd_limits: Some(PdLimits {
+                                max_voltage_mv: mv,
+                                max_current_ma: ma,
+                                max_power_mw: mw,
+                            }),
+                        };
+                        let result = FixedPdoPlan::from_policy(policy);
+                        let valid = !enabled || (mv >= 5_000 && ma >= 10 && mw >= 50);
+                        assert_eq!(validate_v1_policy(policy).is_ok(), valid);
+                        assert_eq!(result.is_ok(), valid);
+                        if let Ok(plan) = result {
+                            assert_eq!(plan.pd_enabled, enabled);
+                            assert_eq!(plan.enabled_voltage_bits & 0xf0, 0);
+                            for (voltage, present, units) in [
+                                (5_000, plan.pd_enabled, plan.current_5v_10ma),
+                                (
+                                    9_000,
+                                    plan.enabled_voltage_bits & 1 != 0,
+                                    plan.current_9v_10ma,
+                                ),
+                                (
+                                    12_000,
+                                    plan.enabled_voltage_bits & 2 != 0,
+                                    plan.current_12v_10ma,
+                                ),
+                                (
+                                    15_000,
+                                    plan.enabled_voltage_bits & 4 != 0,
+                                    plan.current_15v_10ma,
+                                ),
+                                (
+                                    20_000,
+                                    plan.enabled_voltage_bits & 8 != 0,
+                                    plan.current_20v_10ma,
+                                ),
+                            ] {
+                                let expected = if enabled && voltage <= mv {
+                                    ma.min(mw * 1000 / voltage) / 10
+                                } else {
+                                    0
+                                };
+                                assert_eq!(u32::from(units), expected);
+                                assert_eq!(present, expected > 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
