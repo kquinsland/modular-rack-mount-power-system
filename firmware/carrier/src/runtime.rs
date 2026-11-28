@@ -1,13 +1,14 @@
-use carrier_firmware::{CAN_DATA_BITRATE, CAN_NOMINAL_BITRATE, NODE};
+#[cfg(not(feature = "deploy"))]
+use carrier_firmware::NODE;
+use carrier_firmware::{CAN_DATA_BITRATE, CAN_NOMINAL_BITRATE};
+#[cfg(not(feature = "deploy"))]
+use embassy_stm32::can::filter::{Action, FilterType, StandardFilter, StandardFilterSlot};
 use embassy_stm32::{
     bind_interrupts,
     can::{
         self, CanConfigurator,
         config::GlobalFilter,
-        filter::{
-            Action, ExtendedFilter, ExtendedFilterSlot, FilterType, StandardFilter,
-            StandardFilterSlot,
-        },
+        filter::{ExtendedFilter, ExtendedFilterSlot},
         frame::{FdFrame, Header},
     },
     gpio::{Level, Output, Speed},
@@ -16,6 +17,7 @@ use embassy_stm32::{
 };
 use embassy_stm32::{dma, i2c};
 use embassy_time::Duration;
+#[cfg(not(feature = "deploy"))]
 use embedded_can::StandardId;
 use panic_halt as _;
 use pdcan_drivers::sw3538::{DEFAULT_ADDRESS, Sw3538};
@@ -120,7 +122,7 @@ async fn watch_button(button: embassy_stm32::gpio::Input<'static>) {
     }
 }
 
-// The isolated bench has one carrier, provisionally addressed as node 1.
+// The deploy build boots with no operational CAN address.
 #[embassy_executor::main]
 async fn main(spawner: embassy_executor::Spawner) -> ! {
     #[cfg(not(any(feature = "diag-irq-test", feature = "stable-bench")))]
@@ -168,7 +170,13 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         watchdog.pet();
         watchdog
     };
-    let regions = embassy_stm32::flash::Flash::new_blocking(p.FLASH).into_blocking_regions();
+    let flash = embassy_stm32::flash::Flash::new_blocking(p.FLASH);
+    #[cfg(feature = "stable-bench")]
+    let ((bootloader, bootloader_build), flash) = {
+        let mut flash = flash;
+        (pdcan_drivers::bootloader_version(&mut flash), flash)
+    };
+    let regions = flash.into_blocking_regions();
     let flash = embassy_sync::blocking_mutex::Mutex::<
         embassy_sync::blocking_mutex::raw::NoopRawMutex,
         _,
@@ -222,7 +230,9 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     cfg.set_bitrate(CAN_NOMINAL_BITRATE);
     cfg.set_fd_data_bitrate(CAN_DATA_BITRATE, false);
     cfg.set_config(cfg.config().set_global_filter(GlobalFilter::reject_all()));
+    #[cfg(not(feature = "deploy"))]
     let req = StandardId::new(diag::REQUEST_ID).unwrap();
+    #[cfg(not(feature = "deploy"))]
     cfg.properties().set_standard_filter(
         StandardFilterSlot::_0,
         StandardFilter {
@@ -283,10 +293,13 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let mut status_sequence = 0;
     #[cfg(feature = "stable-bench")]
     let node_info = pdcan_protocol::NodeInfo {
-        node: NODE,
+        node: pdcan_protocol::BROADCAST_NODE,
         descriptor: carrier_firmware::DESCRIPTOR,
         firmware: carrier_firmware::update::VERSION,
-        bootloader: pdcan_types::FirmwareVersion::ZERO,
+        bootloader,
+        firmware_build: pdcan_types::SOURCE_BUILD,
+        bootloader_build,
+        hardware_design: pdcan_types::HARDWARE_DESIGN,
         partition_layout: carrier_firmware::PARTITION_LAYOUT_VERSION,
     };
     #[cfg(feature = "persistent-settings")]
@@ -312,8 +325,49 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let mut updater = carrier_firmware::update::receiver(partitions.dfu, writable);
     #[cfg(feature = "diag-watchdog-running")]
     let mut fault_deadline = None;
+    #[cfg(feature = "deploy")]
+    let mut lease = carrier_firmware::commissioning::Lease::new(pdcan_types::NodeUid::from_bytes(
+        embassy_stm32::uid::uid(),
+    ));
+    #[cfg(feature = "deploy")]
+    let mut previous_route = None;
+    #[cfg(feature = "deploy")]
+    updater.set_node(None);
     #[cfg_attr(not(feature = "diag-confirm-trial"), allow(unused_labels))]
     'service: loop {
+        #[cfg(feature = "deploy")]
+        let route = {
+            let now = embassy_time::Instant::now().as_millis();
+            if let Some(claim) = lease.poll_claim(now) {
+                let frame = to_fd(pdcan_protocol::allocation::encode_claim(claim).unwrap());
+                let delivered = pdcan_drivers::fdcan::transmit_confirmed(&mut bus, &frame).await;
+                lease.complete_send(claim, delivered, embassy_time::Instant::now().as_millis());
+            }
+            if let Some(reply) = lease.take_result() {
+                let _ = embassy_time::with_timeout(
+                    Duration::from_millis(20),
+                    bus.write_fd(&to_fd(reply)),
+                )
+                .await;
+            }
+            let route = lease.node();
+            if route != previous_route {
+                updater.set_node(route);
+                // Discard pending address-scoped requests; local supply supervision
+                // and the durable emergency latch continue regardless of routing.
+                deferred = carrier_firmware::restart::DeferredEnable::default();
+                recent = settings::RecentCommands::default();
+                bus_cache = pdcan_protocol::diag_bus::Replay::default();
+                last = None;
+                previous_route = route;
+            }
+            route
+        };
+        #[cfg(not(feature = "deploy"))]
+        let route = pdcan_types::NodeId::new(NODE).ok();
+        let node = route.map_or(pdcan_protocol::BROADCAST_NODE, pdcan_types::NodeId::get);
+        #[cfg(feature = "stable-bench")]
+        let node_info = pdcan_protocol::NodeInfo { node, ..node_info };
         #[cfg(feature = "diag-confirm-trial")]
         let received = 'receive: {
             // Allow the host to witness the trial version, then expire the real
@@ -345,7 +399,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             #[cfg(feature = "stable-bench")]
             if BUTTON_PRESS.try_take().is_some() {
                 let event = pdcan_protocol::encode_button_press(
-                    NODE,
+                    node,
                     pdcan_types::NodeUid::from_bytes(embassy_stm32::uid::uid()),
                 )
                 .unwrap();
@@ -363,7 +417,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     deferred.cancel(pdcan_protocol::CommandResult::HardwareFault, &mut recent);
                 }
                 if let Some((req, reason)) = deferred.take_cancellation() {
-                    let response = settings::reply(NODE, req, Err(reason));
+                    let response = settings::reply(node, req, Err(reason));
                     let _ = embassy_time::with_timeout(
                         Duration::from_millis(20),
                         bus.write_fd(&to_fd(response)),
@@ -456,6 +510,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     timeout = timeout.min(Duration::from_millis(10));
                 }
             }
+            #[cfg(feature = "deploy")]
+            let timeout = timeout.min(Duration::from_millis(20));
             let Ok(result) = embassy_time::with_timeout(timeout, bus.read_fd()).await else {
                 continue 'service;
             };
@@ -466,12 +522,78 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         let Ok(packet) = received else {
             continue;
         };
-        if let embedded_can::Id::Extended(id) = packet.id() {
+        #[cfg(feature = "deploy")]
+        let addressed_diag = match packet.id() {
+            embedded_can::Id::Extended(id)
+                if packet.header().fdcan()
+                    && packet.header().bit_rate_switching()
+                    && !packet.header().rtr() =>
+            {
+                let id = pdcan_protocol::ExtendedId::new(id.as_raw()).unwrap();
+                route.and_then(|n| {
+                    diag::addressed_request(id, n)
+                        .map(|requester| diag::addressed_id(n, requester, true))
+                })
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "deploy"))]
+        let addressed_diag: Option<pdcan_protocol::ExtendedId> = None;
+        if let embedded_can::Id::Extended(id) = packet.id()
+            && addressed_diag.is_none()
+        {
             if packet.header().fdcan()
                 && packet.header().bit_rate_switching()
                 && !packet.header().rtr()
             {
-                #[cfg(feature = "stable-bench")]
+                #[cfg(feature = "deploy")]
+                {
+                    let id = pdcan_protocol::ExtendedId::new(id.as_raw()).unwrap();
+                    // Rev A has no slot-select contact. Its only route is a UID-targeted
+                    // standalone assignment; a future pin adapter supplies selected=true.
+                    let reply = pdcan_protocol::answer_discovery_at(
+                        id,
+                        packet.data(),
+                        embassy_stm32::uid::uid(),
+                        node_info,
+                        route,
+                        lease.state(),
+                    )
+                    .or_else(|| {
+                        lease.receive(
+                            id,
+                            packet.data(),
+                            false,
+                            embassy_time::Instant::now().as_millis(),
+                        )
+                    });
+                    if let Some(reply) = reply {
+                        let _ = embassy_time::with_timeout(
+                            Duration::from_millis(20),
+                            bus.write_fd(&to_fd(reply)),
+                        )
+                        .await;
+                        if let Some(placement) = lease.placement_reply(id, packet.data()) {
+                            let _ = embassy_time::with_timeout(
+                                Duration::from_millis(20),
+                                bus.write_fd(&to_fd(placement)),
+                            )
+                            .await;
+                        }
+                        if let Some(fault) = lease.fault_reply(id, packet.data()) {
+                            let _ = embassy_time::with_timeout(
+                                Duration::from_millis(20),
+                                bus.write_fd(&to_fd(fault)),
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+                    if lease.node() != route {
+                        continue; // Flush queued commands under the previous lease before handling another frame.
+                    }
+                }
+                #[cfg(all(feature = "stable-bench", not(feature = "deploy")))]
                 if let Some(reply) = pdcan_protocol::answer_discovery(
                     pdcan_protocol::ExtendedId::new(id.as_raw()).unwrap(),
                     packet.data(),
@@ -491,7 +613,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 ) {
                     use carrier_firmware::restart::Dispatch;
                     use pdcan_protocol::{CommandResult, ControlCommand as C};
-                    if req.node != NODE && req.node != pdcan_protocol::BROADCAST_NODE {
+                    if req.node != node && req.node != pdcan_protocol::BROADCAST_NODE {
                         continue;
                     }
                     #[cfg(feature = "stable-bench")]
@@ -588,7 +710,11 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                             result
                         }
                     };
-                    let response = settings::reply(NODE, req, result);
+                    if route.is_none() {
+                        // Unassigned carriers obey broadcast emergency disable silently.
+                        continue;
+                    }
+                    let response = settings::reply(node, req, result);
                     let frame = FdFrame::new(
                         Header::new_fd(
                             embedded_can::ExtendedId::new(response.id().get())
@@ -644,7 +770,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                         if let Some((req, reason)) = deferred.take_cancellation() {
                             let _ = embassy_time::with_timeout(
                                 Duration::from_millis(20),
-                                bus.write_fd(&to_fd(settings::reply(NODE, req, Err(reason)))),
+                                bus.write_fd(&to_fd(settings::reply(node, req, Err(reason)))),
                             )
                             .await;
                         }
@@ -665,17 +791,26 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             }
             continue;
         }
-        if packet.id() != &req.into() || packet.header().rtr() {
+        #[cfg(feature = "deploy")]
+        let Some(reply_id) = addressed_diag
+            .map(|id| embedded_can::Id::Extended(embedded_can::ExtendedId::new(id.get()).unwrap()))
+        else {
             continue;
-        }
+        };
+        #[cfg(not(feature = "deploy"))]
+        let reply_id: embedded_can::Id = {
+            if packet.id() != &req.into() || packet.header().rtr() {
+                continue;
+            }
+            StandardId::new(diag::RESPONSE_ID).unwrap().into()
+        };
         #[cfg(feature = "diag-startup-trace")]
         if packet.header().fdcan()
             && packet.header().bit_rate_switching()
             && let Some(data) =
                 startup_trace.reply(packet.data(), enable.is_set_high(), pgood.is_high())
         {
-            let id = StandardId::new(diag::RESPONSE_ID).unwrap();
-            let frame = FdFrame::new(Header::new_fd(id.into(), 32, false, true), &data).unwrap();
+            let frame = FdFrame::new(Header::new_fd(reply_id, 32, false, true), &data).unwrap();
             let _ =
                 embassy_time::with_timeout(Duration::from_millis(50), bus.write_fd(&frame)).await;
             continue;
@@ -685,8 +820,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             && packet.header().bit_rate_switching()
             && let Some(data) = settings.readback(packet.data())
         {
-            let id = embedded_can::StandardId::new(diag::RESPONSE_ID).unwrap();
-            let frame = FdFrame::new(Header::new_fd(id.into(), 48, false, true), &data).unwrap();
+            let frame = FdFrame::new(Header::new_fd(reply_id, 48, false, true), &data).unwrap();
             let _ =
                 embassy_time::with_timeout(Duration::from_millis(50), bus.write_fd(&frame)).await;
             continue;
@@ -709,7 +843,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             && packet.header().bit_rate_switching()
             && let Ok(request) = <&pdcan_protocol::diag_bus::Frame>::try_from(packet.data())
             && request[0] == diag::VERSION
-            && request[10] == NODE
+            && request[10] == node
             && (pdcan_protocol::diag_bus::PROBE..=pdcan_protocol::diag_bus::UPDATE)
                 .contains(&request[1])
         {
@@ -734,9 +868,9 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 supervision = None;
                 first_error = None;
             }
-            let id = StandardId::new(diag::RESPONSE_ID).unwrap();
+
             bus.write_fd(
-                &FdFrame::new(Header::new_fd(id.into(), 64, false, true), &response).unwrap(),
+                &FdFrame::new(Header::new_fd(reply_id, 64, false, true), &response).unwrap(),
             )
             .await;
             continue;
@@ -746,9 +880,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             && packet.header().bit_rate_switching()
             && let Some(response) = irq_observer::snapshot(packet.data())
         {
-            let id = StandardId::new(diag::RESPONSE_ID).unwrap();
             bus.write_fd(
-                &FdFrame::new(Header::new_fd(id.into(), 48, false, true), &response).unwrap(),
+                &FdFrame::new(Header::new_fd(reply_id, 48, false, true), &response).unwrap(),
             )
             .await;
             continue;
@@ -827,15 +960,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             for (chunk, value) in response[12..].as_chunks_mut::<4>().0.iter_mut().zip(fields) {
                 chunk.copy_from_slice(&value.to_le_bytes());
             }
-            let reply = StandardId::new(diag::RESPONSE_ID).unwrap();
+
             bus.write_fd(
                 &FdFrame::new(
-                    Header::new_fd(
-                        reply.into(),
-                        48,
-                        false,
-                        packet.header().bit_rate_switching(),
-                    ),
+                    Header::new_fd(reply_id, 48, false, packet.header().bit_rate_switching()),
                     &response,
                 )
                 .unwrap(),
@@ -874,13 +1002,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                         if selected == Ok(true) {
                             response[11] = 1;
                             response[12] = 8;
-                            let id = StandardId::new(diag::RESPONSE_ID).unwrap();
+
                             bus.write_fd(
-                                &FdFrame::new(
-                                    Header::new_fd(id.into(), 16, false, true),
-                                    &response,
-                                )
-                                .unwrap(),
+                                &FdFrame::new(Header::new_fd(reply_id, 16, false, true), &response)
+                                    .unwrap(),
                             )
                             .await;
                             embassy_time::Timer::after_millis(10).await;
@@ -1168,22 +1293,17 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 response
             }
         };
-        let reply = StandardId::new(diag::RESPONSE_ID).unwrap();
+
         if classic {
             let frame = FdFrame::new(
-                Header::new(reply.into(), 8, false),
+                Header::new(reply_id, 8, false),
                 &diag::classic_response(&response),
             )
             .unwrap();
             bus.write_fd(&frame).await;
             continue;
         }
-        let header = Header::new_fd(
-            reply.into(),
-            16,
-            false,
-            packet.header().bit_rate_switching(),
-        );
+        let header = Header::new_fd(reply_id, 16, false, packet.header().bit_rate_switching());
         bus.write_fd(&FdFrame::new(header, &response).unwrap())
             .await;
     }

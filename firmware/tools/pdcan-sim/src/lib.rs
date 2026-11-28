@@ -424,6 +424,9 @@ impl SimulatedNode {
             descriptor: self.descriptor(),
             firmware: self.firmware,
             bootloader: SIMULATED_BOOTLOADER,
+            firmware_build: None,
+            bootloader_build: None,
+            hardware_design: None,
             partition_layout: PARTITION_LAYOUT_VERSION,
         }
     }

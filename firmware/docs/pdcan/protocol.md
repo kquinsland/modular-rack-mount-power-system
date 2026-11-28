@@ -1,4 +1,4 @@
-# PDCAN Protocol 1.0
+# PDCAN Protocol 2.0
 
 PDCAN is the direct host-to-node protocol for the Generation-2 backplane and
 carrier boards. Every board is an independent STM32C092GCU6 CAN-FD node. A
@@ -60,7 +60,7 @@ The token is an integrity/routing aid, not authentication.
 | Telemetry | 4 | `POWER` | Node | Node | 16 | no |
 | Telemetry | 4 | `TEMPERATURE` | Node | Node | 16 | no |
 | Management | 5 | `HEARTBEAT` | Node | Node | 16 | no |
-| Management | 5 | `NODE_INFO` | Node | Node | 32 | no |
+| Management | 5 | `NODE_INFO` | Node | Node | 48 | no |
 | Management | 5 | `BINDING` | Node | Node | 16 | no |
 | Firmware | 5 | `FW_BEGIN` | Host | Node | 64 | yes |
 | Firmware | 5 | `FW_DATA` | Host | Node | 64 | no |
@@ -93,6 +93,18 @@ Discovery reports the STM32 96-bit UID, optional Node ID, commissioning state,
 protocol version, application and bootloader versions, hardware revision,
 partition layout, role, optional carrier profile, capability flags, and update
 impact.
+
+Protocol 2.0 includes build provenance in the discovery reply. Bytes
+0–15 contain the UID, current address, commissioning state and protocol
+version. Bytes 16–55 carry the 40-byte node-info body. Bytes 56–63 echo the
+discovery nonce. An addressed `NODE_INFO` carries the same body and eight
+reserved zero bytes. The firmware, installed bootloader, and optional hardware
+design Git prefixes occupy four bytes each at body offsets 28, 32 and 36 in
+printed hex order. Body byte 3 contains update impact in bits 0–1, application
+presence/dirty in bits 2/3, loader presence/dirty in bits 4/5 and hardware
+design presence in bit 6. Bit 7 is reserved. A missing prefix has all-zero
+bytes and a clear dirty bit. A presence flag distinguishes a real all-zero
+prefix from an unknown one.
 
 Roles are `backplane` and `carrier`. Carrier profiles currently include
 `basic`, `sw3538`, `accessory`, and `high_power_240w`. A profile declares whether activation is
@@ -155,4 +167,49 @@ before this is treated as an authenticated update channel.
 
 Major version mismatch is incompatible. A minor version may add messages or
 capability-gated fields without changing existing encodings. Existing message
-meaning, offsets, and enum values do not change within major version 1.
+meaning, offsets, and enum values do not change within a major version.
+
+An unassigned carrier sends its debounced button press using commissioning
+opcode 8, priority 6, protocol requester 0 and the commissioning token for
+its UID with nonce zero. The 12-byte payload contains its full UID. An
+assigned carrier sends the ordinary addressed management button event.
+
+### GPIO slot survey on Rev 1.1
+
+After confirming ownership of its eight-address block, a backplane surveys slots
+1 through 6. The selected slot receives address `base + slot`. The six outputs
+are normally released open-drain pins; the carrier pulls its single input high.
+The existing Rev A port and button survey have no slot-select signal.
+
+| Commissioning opcode | Name | Sender | DLC bytes | Purpose |
+|---|---|---|---:|---|
+| 16 | SLOT_START | Backplane | 24 | Reserve this survey with all selectors released |
+| 17 | SLOT_PROBE | Backplane | 24 | Challenge the carrier after selecting and settling one line |
+| 18 | SLOT_SEEN | Carrier | 48 | Report a matching selection and carrier UID |
+| 19 | SLOT_ASSIGN | Backplane | 48 | Offer the slot address to the sole witnessed UID |
+| 20 | SLOT_CONFIRM | Carrier | 48 | Acknowledge setting the volatile slot address |
+| 21 | SLOT_END | Backplane | 24 | Release selection; withdraw a provisional assignment on failed verification |
+| 22 | SLOT_RECALL | Backplane or host | 20 | Ask surviving carriers about an assignment from this parent |
+| 23 | SLOT_RECALL_REPLY | Carrier | 48 | Report the volatile parent, physical slot, block and carrier UID |
+
+All eight messages use priority 6 and requester 0. Bytes 0–11 hold the parent
+UID; bytes 12–19 hold the little-endian session nonce. Except for SLOT_RECALL,
+byte 20 is the aligned block base and byte 21 is the one-based physical slot.
+For 48-byte messages bytes 22–33 hold the carrier UID. For SLOT_END, byte 22 is
+0 on completion or 1 on withdrawal. All other trailing bytes must be zero.
+The arbitration token is the commissioning token of the carrier UID when
+present, otherwise the parent UID, and the nonce.
+
+The carrier must observe a released input at SLOT_START and an asserted input
+at both SLOT_PROBE and SLOT_ASSIGN for the same tuple. A missing witness marks
+the slot unidentified. A second UID makes the result ambiguous. A conflicting
+SLOT_START makes participants abandon the selection and retry with staggered
+deadlines. An abandoned reservation expires. No GPIO remains asserted while
+waiting for another parent's reservation. Survey timeouts and collisions leave
+power policy alone. The backplane revisits its six slots periodically so an
+independently rebooted carrier can recover its route.
+
+A parent recovering from reset can send SLOT_RECALL without selecting a slot.
+Only a reply with the requested parent UID and nonce is evidence for reclaiming
+a block. A normal discovery scan can also carry a matching SLOT_RECALL_REPLY
+as evidence of the carrier's current assignment.

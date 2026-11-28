@@ -1,6 +1,12 @@
+#[cfg(feature = "deploy")]
+#[path = "runtime/block_handoff.rs"]
+mod block_handoff;
 #[cfg(feature = "persistent-settings")]
 #[path = "bin/diag/fans.rs"]
 mod fans;
+#[cfg(feature = "deploy")]
+#[path = "runtime/routing.rs"]
+mod routing;
 #[path = "bin/diag/sensor.rs"]
 mod sensor;
 #[path = "bin/diag/tach.rs"]
@@ -72,6 +78,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let mut cfg = embassy_stm32::Config::default();
     cfg.rcc.hsi.as_mut().unwrap().sys_div = HsiSysDiv::DIV2;
     let p = embassy_stm32::init(cfg);
+    #[cfg(feature = "deploy")]
+    let preferred_block = block_handoff::take();
     let mut fans = SimplePwm::new(
         p.TIM2,
         Some(PwmPin::new(p.PA0, OutputType::PushPull)),
@@ -105,11 +113,14 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         },
     );
     let mut bus = cfg.into_normal_mode();
-    let flash = Mutex::<NoopRawMutex, _>::new(RefCell::new(
-        Flash::new_blocking(p.FLASH)
-            .into_blocking_regions()
-            .bank1_region,
-    ));
+    let flash = Flash::new_blocking(p.FLASH);
+    #[cfg(feature = "stable-bench")]
+    let ((bootloader, bootloader_build), flash) = {
+        let mut flash = flash;
+        (pdcan_drivers::bootloader_version(&mut flash), flash)
+    };
+    let flash =
+        Mutex::<NoopRawMutex, _>::new(RefCell::new(flash.into_blocking_regions().bank1_region));
     #[cfg(feature = "persistent-settings")]
     let mut settings = FanStore::open(
         embassy_embedded_hal::flash::partition::BlockingPartition::new(
@@ -164,7 +175,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         major: 0,
         minor: 1,
         patch: if cfg!(feature = "stable-bench") {
-            10
+            11
         } else if cfg!(feature = "persistent-settings") {
             7
         } else if cfg!(feature = "diag-watchdog-fans") {
@@ -177,6 +188,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             0
         },
     };
+    #[cfg(feature = "deploy")]
+    let version = pdcan_types::DISTRIBUTION_VERSION.unwrap_or(version);
     #[cfg(feature = "stable-bench")]
     let rail_pgood = Input::new(p.PA3, Pull::None);
     #[cfg(feature = "stable-bench")]
@@ -186,7 +199,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         node: NODE,
         descriptor: DESCRIPTOR,
         firmware: version,
-        bootloader: FirmwareVersion::ZERO,
+        bootloader,
+        firmware_build: pdcan_types::SOURCE_BUILD,
+        bootloader_build,
+        hardware_design: pdcan_types::HARDWARE_DESIGN,
         partition_layout: PARTITION_LAYOUT_VERSION,
     };
     #[cfg(feature = "persistent-settings")]
@@ -224,6 +240,12 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         DESCRIPTOR.update_impact,
         version,
     );
+    #[cfg(feature = "deploy")]
+    let mut routing = routing::Routing::new(
+        pdcan_types::NodeUid::from_bytes(embassy_stm32::uid::uid()),
+        preferred_block,
+        None, // Rev A has no slot selector contacts.
+    );
     let timer = cortex_m::Peripherals::take().unwrap().SYST;
     let dq = OutputOpenDrain::new(p.PA15, Level::High, Speed::Low);
     spawner.spawn(sensor::sample(sensor::Bus::new(dq, timer)).unwrap());
@@ -250,6 +272,18 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             }
         }
         watchdog.pet();
+        #[cfg(feature = "deploy")]
+        let route = {
+            routing.poll(&mut bus).await;
+            routing.node()
+        };
+        #[cfg(not(feature = "deploy"))]
+        let route = Some(NodeId::new(NODE).unwrap());
+        #[cfg(feature = "deploy")]
+        rx.set_node(route);
+        let node = route.map_or(pdcan_protocol::BROADCAST_NODE, NodeId::get);
+        #[cfg(feature = "stable-bench")]
+        let node_info = pdcan_protocol::NodeInfo { node, ..node_info };
         if duty_until.is_some_and(|end| embassy_time::Instant::now() >= end) {
             #[cfg(not(feature = "persistent-settings"))]
             {
@@ -264,28 +298,49 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         if duty_until.is_none() {
             fan_outputs.tick(&mut fans);
         }
-        if let Ok(reading) = sensor::SAMPLES.try_receive() {
+        if let Some(route) = route
+            && let Ok(reading) = sensor::SAMPLES.try_receive()
+        {
             let f = encode_temperature(TemperatureTelemetry {
-                node: NODE,
+                node: route.get(),
                 reading,
             })
             .unwrap();
             let _ = with_timeout(Duration::from_millis(20), bus.write_fd(&to_fd(f))).await;
         }
-        let Ok(Ok(packet)) = with_timeout(Duration::from_millis(100), bus.read_fd()).await else {
+        let Ok(Ok(packet)) = with_timeout(Duration::from_millis(20), bus.read_fd()).await else {
             continue;
         };
         let f = &packet.frame;
         if !f.header().fdcan() || !f.header().bit_rate_switching() || f.header().rtr() {
             continue;
         }
-        if *f.id() == embedded_can::Id::Standard(request_id) {
+        #[cfg(feature = "deploy")]
+        let diagnostic_reply_id = match (*f.id(), route) {
+            (embedded_can::Id::Extended(id), Some(route)) => {
+                let id = ExtendedId::new(id.as_raw()).unwrap();
+                pdcan_protocol::diag::addressed_request(id, route).map(|requester| {
+                    embedded_can::Id::Extended(
+                        embedded_can::ExtendedId::new(
+                            pdcan_protocol::diag::addressed_id(route, requester, true).get(),
+                        )
+                        .unwrap(),
+                    )
+                })
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "deploy"))]
+        let diagnostic_reply_id = (*f.id() == embedded_can::Id::Standard(request_id)).then(|| {
+            embedded_can::Id::Standard(
+                embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap(),
+            )
+        });
+        if let Some(reply_id) = diagnostic_reply_id {
             let data = f.data();
             #[cfg(feature = "persistent-settings")]
             if let Some(data) = settings.readback(data) {
-                let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
-                let frame =
-                    FdFrame::new(Header::new_fd(id.into(), 48, false, true), &data).unwrap();
+                let frame = FdFrame::new(Header::new_fd(reply_id, 48, false, true), &data).unwrap();
                 let _ = embassy_time::with_timeout(Duration::from_millis(50), bus.write_fd(&frame))
                     .await;
                 continue;
@@ -359,9 +414,9 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     }
                 });
                 reply[10] = result.err().unwrap_or(CommandResult::Ok) as u8;
-                let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
+
                 let frame =
-                    FdFrame::new(Header::new_fd(id.into(), 24, false, true), &reply).unwrap();
+                    FdFrame::new(Header::new_fd(reply_id, 24, false, true), &reply).unwrap();
                 let _ = with_timeout(Duration::from_millis(50), bus.write_fd(&frame)).await;
                 continue;
             }
@@ -376,19 +431,21 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     fan_outputs.tick(&mut fans);
                 }
                 reply[12..14].copy_from_slice(&fan_outputs.applied);
-                let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
+
                 let frame =
-                    FdFrame::new(Header::new_fd(id.into(), 16, false, true), &reply).unwrap();
+                    FdFrame::new(Header::new_fd(reply_id, 16, false, true), &reply).unwrap();
                 let _ = with_timeout(Duration::from_millis(50), bus.write_fd(&frame)).await;
                 continue;
             }
             #[cfg(feature = "persistent-settings")]
-            if data.get(1).is_none_or(|op| {
-                !matches!(
-                    *op,
-                    diag::INA_SAMPLE | diag::FAN_TACH_SAMPLE | diag::FAN_DUTY
-                )
-            }) {
+            if data.len() != 16
+                || data.get(1).is_none_or(|op| {
+                    !matches!(
+                        *op,
+                        diag::INA_SAMPLE | diag::FAN_TACH_SAMPLE | diag::FAN_DUTY
+                    )
+                })
+            {
                 continue;
             }
 
@@ -407,15 +464,15 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 ]) {
                     bytes.copy_from_slice(&count.to_le_bytes());
                 }
-                let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
+
                 let frame =
-                    FdFrame::new(Header::new_fd(id.into(), 32, false, true), &reply).unwrap();
+                    FdFrame::new(Header::new_fd(reply_id, 32, false, true), &reply).unwrap();
                 let _ = with_timeout(Duration::from_millis(20), bus.write_fd(&frame)).await;
                 continue;
             }
             if let Ok(request) = <&pdcan_protocol::diag_bus::Frame>::try_from(data)
                 && request[0] == diag::VERSION
-                && request[10] == NODE
+                && request[10] == node
                 && (pdcan_protocol::diag_bus::PROBE..=pdcan_protocol::diag_bus::UPDATE)
                     .contains(&request[1])
             {
@@ -427,9 +484,9 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     request,
                 )
                 .await;
-                let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
+
                 let frame =
-                    FdFrame::new(Header::new_fd(id.into(), 64, false, true), &response).unwrap();
+                    FdFrame::new(Header::new_fd(reply_id, 64, false, true), &response).unwrap();
                 let _ = with_timeout(Duration::from_millis(20), bus.write_fd(&frame)).await;
                 continue;
             }
@@ -453,9 +510,9 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 } else {
                     reply[10] = 1;
                 }
-                let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
+
                 let frame =
-                    FdFrame::new(Header::new_fd(id.into(), 16, false, true), &reply).unwrap();
+                    FdFrame::new(Header::new_fd(reply_id, 16, false, true), &reply).unwrap();
                 let _ = with_timeout(Duration::from_millis(20), bus.write_fd(&frame)).await;
                 continue;
             }
@@ -510,15 +567,27 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     reply[10] = 2;
                 }
             }
-            let id = embedded_can::StandardId::new(diag::BACKPLANE_RESPONSE_ID).unwrap();
-            let frame = FdFrame::new(Header::new_fd(id.into(), 48, false, true), &reply).unwrap();
+
+            let frame = FdFrame::new(Header::new_fd(reply_id, 48, false, true), &reply).unwrap();
             let _ = with_timeout(Duration::from_millis(20), bus.write_fd(&frame)).await;
             continue;
         }
         let embedded_can::Id::Extended(raw) = f.id() else {
             continue;
         };
-        #[cfg(feature = "stable-bench")]
+        #[cfg(feature = "deploy")]
+        if routing
+            .receive(
+                &mut bus,
+                ExtendedId::new(raw.as_raw()).unwrap(),
+                f.data(),
+                node_info,
+            )
+            .await
+        {
+            continue;
+        }
+        #[cfg(all(feature = "stable-bench", not(feature = "deploy")))]
         if let Some(reply) = pdcan_protocol::answer_discovery(
             ExtendedId::new(raw.as_raw()).unwrap(),
             f.data(),
@@ -533,7 +602,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             pdcan_protocol::decode_control_request(ExtendedId::new(raw.as_raw()).unwrap(), f.data())
         {
             use pdcan_protocol::ControlCommand as C;
-            if req.node != NODE && req.node != pdcan_protocol::BROADCAST_NODE {
+            if req.node != node && req.node != pdcan_protocol::BROADCAST_NODE {
                 continue;
             }
             #[cfg(feature = "stable-bench")]
@@ -602,9 +671,12 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 recent.remember(req, result);
                 result
             };
+            if route.is_none() {
+                continue;
+            }
             let _ = with_timeout(
                 Duration::from_millis(50),
-                bus.write_fd(&to_fd(settings::reply(NODE, req, result))),
+                bus.write_fd(&to_fd(settings::reply(node, req, result))),
             )
             .await;
             continue;
@@ -615,6 +687,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             let _ = with_timeout(Duration::from_millis(50), bus.write_fd(&to_fd(reply))).await;
             if rx.activating() {
                 Timer::after_millis(50).await;
+                #[cfg(feature = "deploy")]
+                if let Some(base) = route {
+                    block_handoff::publish(base.get());
+                }
                 cortex_m::peripheral::SCB::sys_reset()
             }
         }

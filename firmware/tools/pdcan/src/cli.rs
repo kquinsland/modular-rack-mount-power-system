@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::deployment::Selected;
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use clap_schema::{CliSchema, CommandSchema, schema_handler};
 
@@ -11,7 +12,7 @@ use super::{
 
 /// Control and inspect Generation-2 PDCAN nodes.
 #[derive(Debug, Parser, CliSchema)]
-#[command(name = "pdcan", version, about)]
+#[command(name = "pdcan", version = option_env!("PDCAN_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")), about)]
 pub struct Cli {
     #[command(flatten)]
     pub network: NetworkArgs,
@@ -21,7 +22,43 @@ pub struct Cli {
 }
 
 impl Cli {
-    pub fn run(self) -> CliResult<()> {
+    pub fn run(mut self, matches: &clap::ArgMatches) -> CliResult<()> {
+        if !matches!(
+            &self.command,
+            Commands::Schema(_)
+                | Commands::DecodeId(_)
+                | Commands::HardwareMap(HardwareMapArgs { node: None })
+                | Commands::Firmware(FirmwareArgs {
+                    command: FirmwareCommands::Inspect(_)
+                })
+                | Commands::Config(ConfigArgs {
+                    command: ConfigAction::Schema(_)
+                })
+        ) {
+            let create = matches!(
+                &self.command,
+                Commands::Scan(ScanArgs { save: true, .. }) | Commands::Topology(_)
+            );
+            let selected = Selected::load(self.network.config.as_deref(), create)?;
+            if matches.value_source("interface") != Some(clap::parser::ValueSource::CommandLine) {
+                self.network
+                    .interface
+                    .clone_from(&selected.config.interface);
+            }
+            for field in [
+                "interface",
+                "requester",
+                "request_id",
+                "timeout_ms",
+                "retries",
+                "json",
+            ] {
+                if matches.value_source(field) == Some(clap::parser::ValueSource::CommandLine) {
+                    self.network.explicit.insert(field.to_owned());
+                }
+            }
+            self.network.deployment = Some(selected);
+        }
         self.command.run(&self.network)
     }
 }
@@ -29,6 +66,15 @@ impl Cli {
 /// Options shared by commands that talk to the CAN bus.
 #[derive(Clone, Debug, Args)]
 pub struct NetworkArgs {
+    /// Select one host deployment (overrides `PD_CAN_CONFIG` and the XDG default).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    #[arg(skip)]
+    pub(crate) deployment: Option<Selected>,
+    #[arg(skip)]
+    pub(crate) explicit: std::collections::BTreeSet<String>,
+    #[arg(skip)]
+    pub(crate) diag_node: Option<u8>,
     /// Linux `SocketCAN` interface.
     #[arg(long, short = 'i', default_value = "can0", global = true)]
     pub interface: String,
@@ -56,6 +102,9 @@ pub struct NetworkArgs {
 
 impl NetworkArgs {
     pub(super) fn append_to(&self, arguments: &mut Vec<String>) {
+        if let Some(node) = self.diag_node {
+            arguments.extend(["--diag-target".into(), node.to_string()]);
+        }
         arguments.extend(["--interface".into(), self.interface.clone()]);
         arguments.extend(["--requester".into(), self.requester.to_string()]);
         arguments.extend(["--timeout-ms".into(), self.timeout_ms.to_string()]);
@@ -68,6 +117,31 @@ impl NetworkArgs {
         }
     }
 
+    pub(crate) fn selected(&self) -> &Selected {
+        self.deployment
+            .as_ref()
+            .expect("deployment loaded during CLI startup")
+    }
+
+    fn uid(&self, target: &str) -> CliResult<String> {
+        Ok(crate::format_uid(self.selected().config.uid(target)?))
+    }
+
+    fn route(&self, target: &str) -> CliResult<String> {
+        if target.bytes().all(|b| b.is_ascii_digit()) && target.len() != 24 {
+            return Ok(crate::parse_node(target)?.get().to_string());
+        }
+        let uid = self.selected().config.uid(target)?;
+        #[cfg(target_os = "linux")]
+        {
+            Ok(crate::linux::inventory::resolve(self, Some(uid), None)?.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = uid;
+            Err("live UID resolution requires Linux SocketCAN".into())
+        }
+    }
     pub(super) fn execute(&self, mut arguments: Vec<String>) -> CliResult<()> {
         self.append_to(&mut arguments);
         run_network(&arguments)
@@ -76,6 +150,10 @@ impl NetworkArgs {
 
 #[derive(Debug, Subcommand, CommandSchema)]
 pub enum Commands {
+    /// Inspect the selected deployment file and its schema.
+    Config(ConfigArgs),
+    /// Show effective configuration and where each value came from.
+    Doctor(DoctorArgs),
     /// Control one diagnostic carrier on an isolated bench CAN bus.
     Diag(DiagArgs),
     /// Passively monitor CAN traffic as decoded text or raw and decoded JSON Lines.
@@ -94,9 +172,9 @@ pub enum Commands {
     ListenButton(ListenButtonArgs),
     /// Ask a physical node to display its identify LED pattern.
     Identify(IdentifyArgs),
-    /// Persist a Node ID for a UID.
+    /// Assign a temporary CAN node ID to a standalone carrier UID or alias.
     Assign(AssignArgs),
-    /// Clear the persisted Node ID for a UID.
+    /// Release the temporary CAN node ID for a UID or alias.
     ClearNode(ClearNodeArgs),
     /// Request live state, board descriptor and versions. Use info or scan for the MCU UID.
     Status(StatusArgs),
@@ -121,6 +199,8 @@ pub enum Commands {
 impl Commands {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
         match self {
+            Self::Config(args) => args.run(network),
+            Self::Doctor(args) => args.run(network),
             Self::Diag(args) => args.run(network),
             Self::Monitor(args) => args.run(network),
             Self::DecodeId(args) => args.run(network),
@@ -145,11 +225,116 @@ impl Commands {
     }
 }
 
+#[derive(Debug, Args, CommandSchema)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    command: ConfigAction,
+}
+#[derive(Debug, Subcommand, CommandSchema)]
+enum ConfigAction {
+    /// Print the JSON Schema for a deployment YAML file.
+    Schema(ConfigSchema),
+    /// Validate the selected file offline, including unique aliases and slot references.
+    Validate(ConfigValidate),
+}
+impl ConfigArgs {
+    fn run(self, n: &NetworkArgs) -> CliResult<()> {
+        match self.command {
+            ConfigAction::Schema(a) => a.run(n),
+            ConfigAction::Validate(a) => a.run(n),
+        }
+    }
+}
+#[derive(Debug, Args)]
+struct ConfigSchema {}
+#[schema_handler(run)]
+impl ConfigSchema {
+    #[allow(clippy::unused_self)]
+    fn run(self, _: &NetworkArgs) -> CliResult<()> {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&crate::deployment::schema())
+                .map_err(crate::deployment::artifact)?
+        );
+        Ok(())
+    }
+}
+#[derive(Debug, Args)]
+struct ConfigValidate {}
+#[schema_handler(run)]
+impl ConfigValidate {
+    #[allow(clippy::unused_self)]
+    fn run(self, n: &NetworkArgs) -> CliResult<()> {
+        let s = n.selected();
+        if s.original.is_none() {
+            return Err(format!("deployment file does not exist: {}", s.path.display()).into());
+        }
+        if n.json {
+            println!("{}", serde_json::json!({"valid":true,"path":s.path}));
+        } else {
+            println!("Valid deployment {}", s.path.display());
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Compare saved observations with nodes responding on the selected CAN interface.
+    #[arg(long)]
+    live: bool,
+}
+#[schema_handler(run)]
+impl DoctorArgs {
+    fn run(self, n: &NetworkArgs) -> CliResult<()> {
+        let s = n.selected();
+        let mut report = serde_json::json!({"config":{"path":s.path,"source":s.source,"present":s.original.is_some()},"deployment":s.config,"options":{}});
+        for (key, v) in [
+            ("interface", serde_json::json!(n.interface)),
+            ("requester", n.requester.into()),
+            ("request_id", serde_json::json!(n.request_id)),
+            ("timeout_ms", n.timeout_ms.into()),
+            ("retries", n.retries.into()),
+            ("json", n.json.into()),
+        ] {
+            let source = if n.explicit.contains(key) {
+                "command line"
+            } else if key == "interface" && s.original.is_some() {
+                "deployment file"
+            } else {
+                "built-in default"
+            };
+            report["options"][key] = serde_json::json!({"value":v,"source":source});
+        }
+        if self.live {
+            #[cfg(target_os = "linux")]
+            {
+                report["live"] = crate::linux::inventory::doctor(n)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err("live doctor requires Linux SocketCAN".into());
+            }
+        }
+        if n.json {
+            println!("{report}");
+        } else {
+            println!(
+                "{}",
+                serde_yaml_ng::to_string(&report).map_err(crate::deployment::artifact)?
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct MonitorArgs {
     /// Output format. JSONL includes raw classic and FD frames even when decoding is unavailable.
     #[arg(long, value_parser = ["text", "jsonl"], default_value = "text")]
     format: String,
+    /// Show only one 1-Wire probe, selected by alias or family-first hexadecimal ROM.
+    #[arg(long)]
+    sensor: Option<String>,
     /// Stop after this many displayed frames.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     count: Option<u64>,
@@ -159,6 +344,12 @@ pub struct MonitorArgs {
 impl MonitorArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
         let mut arguments = vec!["monitor".into(), "--format".into(), self.format];
+        if let Some(sensor) = self.sensor {
+            arguments.extend([
+                "--sensor".into(),
+                network.selected().config.probe_rom(&sensor)?,
+            ]);
+        }
         if let Some(count) = self.count {
             arguments.extend(["--count".into(), count.to_string()]);
         }
@@ -182,15 +373,14 @@ impl DecodeIdArgs {
 #[derive(Debug, Args)]
 pub struct HardwareMapArgs {
     /// Optional live node ID. Omit to list known board variants offline.
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: Option<u8>,
+    node: Option<String>,
 }
 
 #[schema_handler(run)]
 impl HardwareMapArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
         if let Some(node) = self.node {
-            network.execute(vec!["hardware-map".into(), node.to_string()])
+            network.execute(vec!["hardware-map".into(), network.route(&node)?])
         } else {
             for board in pdcan_types::hardware::BOARDS {
                 crate::print_hardware_map(board, network.json, None);
@@ -210,12 +400,15 @@ pub struct TopologyArgs {
 enum TopologyCommand {
     /// Walk physical slots with carrier button presses, empty declarations and skips.
     Build(TopologyBuild),
+    /// Import an existing standalone rack.yaml button survey into the selected deployment.
+    Import(TopologyImport),
 }
 
 impl TopologyArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
         match self.command {
             TopologyCommand::Build(args) => args.run(network),
+            TopologyCommand::Import(args) => args.run(network),
         }
     }
 }
@@ -223,8 +416,8 @@ impl TopologyArgs {
 #[derive(Debug, Args)]
 struct TopologyBuild {
     /// YAML inventory to create or resurvey.
-    #[arg(long, default_value = "rack.yaml")]
-    output: PathBuf,
+    #[arg(long)]
+    output: Option<PathBuf>,
 }
 
 #[schema_handler(run)]
@@ -232,12 +425,31 @@ impl TopologyBuild {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
         #[cfg(target_os = "linux")]
         {
-            crate::linux::topology::build(network, &self.output)
+            crate::linux::topology::build(network, self.output.as_deref())
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (network, self);
             Err("topology discovery requires Linux SocketCAN".into())
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct TopologyImport {
+    inventory: PathBuf,
+}
+#[schema_handler(run)]
+impl TopologyImport {
+    fn run(self, n: &NetworkArgs) -> CliResult<()> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux::topology::import(n, &self.inventory)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (self, n);
+            Err("topology import requires Linux".into())
         }
     }
 }
@@ -256,26 +468,46 @@ impl ListenButtonArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct ScanArgs {}
+pub struct ScanArgs {
+    /// Merge observed boards and 1-Wire probes into the selected deployment.
+    #[arg(long)]
+    save: bool,
+    /// Additional passive sensor/placement observation window for a saved scan, milliseconds.
+    #[arg(long, requires="save",value_parser=clap::value_parser!(u64).range(1..=60000))]
+    observe_ms: Option<u64>,
+}
 
 #[schema_handler(run)]
 impl ScanArgs {
     #[allow(clippy::unused_self)]
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
+        if self.save {
+            #[cfg(target_os = "linux")]
+            {
+                return crate::linux::inventory::save_scan(
+                    network,
+                    self.observe_ms.unwrap_or(3500),
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err("discovery requires Linux SocketCAN".into());
+            }
+        }
         network.execute(vec!["scan".into()])
     }
 }
 
 #[derive(Debug, Args)]
 pub struct InfoArgs {
-    /// Commissioned Node ID.
-    node: u8,
+    /// Board UID, alias, or node ID.
+    node: String,
 }
 
 #[schema_handler(run)]
 impl InfoArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
-        network.execute(vec!["info".into(), self.node.to_string()])
+        network.execute(vec!["info".into(), network.route(&self.node)?])
     }
 }
 
@@ -293,7 +525,7 @@ impl IdentifyArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
         network.execute(vec![
             "identify".into(),
-            self.uid,
+            network.uid(&self.uid)?,
             "--seconds".into(),
             self.seconds.to_string(),
         ])
@@ -304,7 +536,7 @@ impl IdentifyArgs {
 pub struct AssignArgs {
     /// STM32 96-bit UID as exactly 24 hexadecimal digits.
     uid: String,
-    /// Node ID to persist (1 through 254).
+    /// Temporary single-node address to claim.
     #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
     node: u8,
 }
@@ -312,7 +544,11 @@ pub struct AssignArgs {
 #[schema_handler(run)]
 impl AssignArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
-        network.execute(vec!["assign".into(), self.uid, self.node.to_string()])
+        network.execute(vec![
+            "assign".into(),
+            network.uid(&self.uid)?,
+            self.node.to_string(),
+        ])
     }
 }
 
@@ -325,21 +561,20 @@ pub struct ClearNodeArgs {
 #[schema_handler(run)]
 impl ClearNodeArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
-        network.execute(vec!["clear-node".into(), self.uid])
+        network.execute(vec!["clear-node".into(), network.uid(&self.uid)?])
     }
 }
 
 #[derive(Debug, Args)]
 pub struct StatusArgs {
-    /// Commissioned Node ID (1 through 254).
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: u8,
+    /// Commissioned board UID, alias, or node ID.
+    node: String,
 }
 
 #[schema_handler(run)]
 impl StatusArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
-        network.execute(vec!["status".into(), self.node.to_string()])
+        network.execute(vec!["status".into(), network.route(&self.node)?])
     }
 }
 
@@ -351,9 +586,8 @@ impl StatusArgs {
         .args(["enabled", "disabled"])
 ))]
 pub struct SetPolicyArgs {
-    /// Carrier Node ID (1 through 254).
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: u8,
+    /// Carrier board UID, alias, or node ID.
+    node: String,
     /// Persist enabled output policy.
     #[arg(long)]
     enabled: bool,
@@ -376,7 +610,7 @@ impl SetPolicyArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
         let mut arguments = vec![
             "set-policy".into(),
-            self.node.to_string(),
+            network.route(&self.node)?,
             if self.enabled {
                 "--enabled".into()
             } else {
@@ -398,9 +632,8 @@ impl SetPolicyArgs {
 
 #[derive(Debug, Args)]
 pub struct SetFanArgs {
-    /// Backplane Node ID (1 through 254).
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: u8,
+    /// Backplane board UID, alias, or node ID.
+    node: String,
     /// FAN1 or FAN2. The corresponding wire IDs 0 and 1 are also accepted.
     #[arg(value_parser = parse_fan)]
     fan: u8,
@@ -429,7 +662,7 @@ impl SetFanArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
         network.execute(vec![
             "set-fan".into(),
-            self.node.to_string(),
+            network.route(&self.node)?,
             self.fan.to_string(),
             "--duty".into(),
             self.duty.to_string(),
@@ -439,9 +672,8 @@ impl SetFanArgs {
 
 #[derive(Debug, Args)]
 pub struct BindArgs {
-    /// Carrier Node ID (1 through 254).
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: u8,
+    /// Carrier board UID, alias, or node ID.
+    node: String,
     /// Backplane STM32 UID as exactly 24 hexadecimal digits.
     backplane_uid: String,
     /// Descriptive zero-based slot index (0 through 254).
@@ -453,8 +685,8 @@ impl BindArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
         network.execute(vec![
             "bind".into(),
-            self.node.to_string(),
-            self.backplane_uid,
+            network.route(&self.node)?,
+            network.uid(&self.backplane_uid)?,
             self.slot.to_string(),
         ])
     }
@@ -462,15 +694,14 @@ impl BindArgs {
 
 #[derive(Debug, Args)]
 pub struct ClearBindingArgs {
-    /// Carrier Node ID (1 through 254).
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: u8,
+    /// Carrier board UID, alias, or node ID.
+    node: String,
 }
 
 #[schema_handler(run)]
 impl ClearBindingArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
-        network.execute(vec!["clear-binding".into(), self.node.to_string()])
+        network.execute(vec!["clear-binding".into(), network.route(&self.node)?])
     }
 }
 
@@ -483,21 +714,28 @@ pub struct EmergencyArgs {
 #[schema_handler(run)]
 impl EmergencyArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
-        network.execute(vec!["emergency-disable".into(), self.node])
+        let target = if self.node == "all" {
+            self.node
+        } else {
+            network.route(&self.node)?
+        };
+        network.execute(vec!["emergency-disable".into(), target])
     }
 }
 
 #[derive(Debug, Args)]
 pub struct AcknowledgeArgs {
-    /// Node ID (1 through 254).
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: u8,
+    /// board UID, alias, or node ID.
+    node: String,
 }
 
 #[schema_handler(run)]
 impl AcknowledgeArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
-        network.execute(vec!["acknowledge-resolved".into(), self.node.to_string()])
+        network.execute(vec![
+            "acknowledge-resolved".into(),
+            network.route(&self.node)?,
+        ])
     }
 }
 
@@ -557,9 +795,8 @@ impl FirmwareInspectArgs {
 
 #[derive(Debug, Args)]
 struct FirmwareStatusArgs {
-    /// Target Node ID (1 through 254).
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: u8,
+    /// Target board UID, alias, or node ID.
+    node: String,
 }
 
 #[schema_handler(run)]
@@ -568,16 +805,15 @@ impl FirmwareStatusArgs {
         network.execute(vec![
             "firmware".into(),
             "status".into(),
-            self.node.to_string(),
+            network.route(&self.node)?,
         ])
     }
 }
 
 #[derive(Debug, Args)]
 struct FirmwareStageArgs {
-    /// Target Node ID (1 through 254).
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: u8,
+    /// Target board UID, alias, or node ID.
+    node: String,
     /// Versioned PDCAN firmware bundle.
     bundle: PathBuf,
 }
@@ -588,7 +824,7 @@ impl FirmwareStageArgs {
         network.execute(vec![
             "firmware".into(),
             "stage".into(),
-            self.node.to_string(),
+            network.route(&self.node)?,
             self.bundle.to_string_lossy().into_owned(),
         ])
     }
@@ -596,9 +832,8 @@ impl FirmwareStageArgs {
 
 #[derive(Debug, Args)]
 struct FirmwareActivateArgs {
-    /// Target Node ID (1 through 254).
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: u8,
+    /// Target board UID, alias, or node ID.
+    node: String,
     /// Acknowledge that activation may interrupt the node's declared service.
     #[arg(long)]
     allow_interruption: bool,
@@ -607,7 +842,11 @@ struct FirmwareActivateArgs {
 #[schema_handler(run)]
 impl FirmwareActivateArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
-        let mut arguments = vec!["firmware".into(), "activate".into(), self.node.to_string()];
+        let mut arguments = vec![
+            "firmware".into(),
+            "activate".into(),
+            network.route(&self.node)?,
+        ];
         if self.allow_interruption {
             arguments.push("--allow-interruption".into());
         }
@@ -617,9 +856,8 @@ impl FirmwareActivateArgs {
 
 #[derive(Debug, Args)]
 struct FirmwareUpdateArgs {
-    /// Target Node ID (1 through 254).
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: u8,
+    /// Target board UID, alias, or node ID.
+    node: String,
     /// Versioned PDCAN firmware bundle.
     bundle: PathBuf,
     /// Acknowledge that activation may interrupt the node's declared service.
@@ -633,7 +871,7 @@ impl FirmwareUpdateArgs {
         let mut arguments = vec![
             "firmware".into(),
             "update".into(),
-            self.node.to_string(),
+            network.route(&self.node)?,
             self.bundle.to_string_lossy().into_owned(),
         ];
         if self.allow_interruption {
@@ -645,9 +883,8 @@ impl FirmwareUpdateArgs {
 
 #[derive(Debug, Args)]
 struct FirmwareAbortArgs {
-    /// Target Node ID (1 through 254).
-    #[arg(value_parser = clap::value_parser!(u8).range(1..=254))]
-    node: u8,
+    /// Target board UID, alias, or node ID.
+    node: String,
 }
 
 #[schema_handler(run)]
@@ -656,7 +893,7 @@ impl FirmwareAbortArgs {
         network.execute(vec![
             "firmware".into(),
             "abort".into(),
-            self.node.to_string(),
+            network.route(&self.node)?,
         ])
     }
 }
@@ -751,6 +988,9 @@ mod tests {
     arg_required_else_help = true
 )]
 pub struct DiagArgs {
+    /// Select a board UID, alias or live node ID (defaults to the unique board of the required role).
+    #[arg(long, global = true)]
+    node: Option<String>,
     #[command(subcommand)]
     bus: Option<DiagSubcommand>,
     /// Volatile carrier or MOD1 operation. Restore reinstates saved voltage options.
@@ -827,6 +1067,34 @@ impl FanDutyArgs {
 #[schema_handler(run)]
 impl DiagArgs {
     fn run(self, network: &NetworkArgs) -> CliResult<()> {
+        #[cfg(target_os = "linux")]
+        let network = {
+            use pdcan_types::NodeRole::{Backplane, Carrier};
+            let role = match &self.bus {
+                Some(DiagSubcommand::Bus(_)) => None,
+                Some(_) => Some(Backplane),
+                None => Some(
+                    if self
+                        .operation
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("backplane-"))
+                    {
+                        Backplane
+                    } else {
+                        Carrier
+                    },
+                ),
+            };
+            let mut n = network.clone();
+            n.diag_node = Some(crate::linux::inventory::diagnostic_target(
+                &n,
+                self.node.as_deref(),
+                role,
+            )?);
+            n
+        };
+        #[cfg(target_os = "linux")]
+        let network = &network;
         if let Some(bus) = self.bus {
             return match bus {
                 DiagSubcommand::Bus(bus) => bus.run(network),

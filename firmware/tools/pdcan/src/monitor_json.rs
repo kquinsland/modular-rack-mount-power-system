@@ -270,6 +270,39 @@ fn extended(raw: u32, data: &[u8]) -> Option<Value> {
             json!({"class":"Commissioning","priority":h.priority,"opcode":h.opcode,"token":h.token,"requester":h.requester.get()})
         }
     };
+    if let Ok(header) = protocol::Header::decode(id)
+        && let Ok(node) = pdcan_types::NodeId::new(header.node)
+        && header.requester != pdcan_types::RequesterId::PROTOCOL
+        && header.opcode <= 1
+        && id == protocol::diag::addressed_id(node, header.requester, header.opcode == 1)
+    {
+        let legacy = match (
+            pdcan_types::allocation::Pool::Backplane.contains(node),
+            header.opcode == 1,
+        ) {
+            (true, true) => BACKPLANE_RESPONSE_ID,
+            (true, false) => BACKPLANE_REQUEST_ID,
+            (false, true) => RESPONSE_ID,
+            (false, false) => REQUEST_ID,
+        };
+        if let Some(mut fields) = diagnostic(u32::from(legacy), data, true) {
+            fields["node"] = header.node.into();
+            fields["requester"] = header.requester.get().into();
+            fields["class"] = "Debug".into();
+            return Some(fields);
+        }
+    }
+    if let Ok((_, report)) = protocol::allocation::decode_fault(id, data) {
+        d["event"] = "allocation_fault".into();
+        d["uid"] = crate::format_uid(report.uid).into();
+        d["disputed_node_id"] = report.node_id.get().into();
+        d["reason"] = format!("{:?}", report.reason).into();
+        return Some(d);
+    }
+    if let Some(message) = protocol::slots::SlotMessage::decode(id, data) {
+        d["message"] = format!("{message:?}").into();
+        return Some(d);
+    }
     if let Ok((node, uid)) = protocol::decode_button_press(id, data) {
         d["event"] = "button_press".into();
         d["uid"] = crate::format_uid(uid).into();
@@ -281,6 +314,9 @@ fn extended(raw: u32, data: &[u8]) -> Option<Value> {
             t.node, r.sensor.source, r.sensor.identifier
         )
         .into();
+        if r.sensor.source == pdcan_types::TemperatureSource::OneWire {
+            d["rom"] = format!("{:016x}", r.sensor.identifier.swap_bytes()).into();
+        }
         d["sequence"] = r.sequence.into();
         d["status"] = format!("{:?}", r.status).into();
         d["measurements"] =
@@ -342,15 +378,35 @@ fn record(interface: &str, f: &CanAnyFrame) -> Value {
         "length":data.len(),"data":hex,"decoded":decoded})
 }
 
-pub(crate) fn stream(socket: &CanFdSocket, interface: &str, count: Option<usize>) -> CliResult<()> {
+pub(crate) fn matches_probe(rom: u64, id: protocol::ExtendedId, data: &[u8]) -> bool {
+    protocol::decode_temperature(id, data).is_ok_and(|t| {
+        t.reading.sensor.source == pdcan_types::TemperatureSource::OneWire
+            && t.reading.sensor.identifier == rom
+    })
+}
+
+pub(crate) fn stream(
+    socket: &CanFdSocket,
+    interface: &str,
+    count: Option<usize>,
+    sensor: Option<u64>,
+) -> CliResult<()> {
     socket
         .set_error_filter_accept_all()
         .map_err(|e| CliError::Transport(e.to_string()))?;
     let mut stdout = io::stdout().lock();
-    for _ in 0..count.unwrap_or(usize::MAX) {
+    let mut displayed = 0;
+    while count.is_none_or(|n| displayed < n) {
         let frame = socket
             .read_frame()
             .map_err(|e| CliError::Transport(format!("read from {interface}: {e}")))?;
+        if let Some(rom) = sensor
+            && !matches!(&frame, CanAnyFrame::Fd(f)
+            if f.is_extended() && protocol::ExtendedId::new(f.raw_id()).is_ok_and(|id| matches_probe(rom, id, f.data())))
+        {
+            continue;
+        }
+        displayed += 1;
         if let Err(e) = writeln!(stdout, "{}", record(interface, &frame)) {
             if e.kind() == io::ErrorKind::BrokenPipe {
                 return Ok(());

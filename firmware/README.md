@@ -46,8 +46,11 @@ status, store settings, and accept application updates over CAN. The carrier
 retains the bounded MOD1 startup and policy verification. The backplane owns
 fan control, tach, and 1-Wire sampling. LED1 remains undriven on Rev A.
 Use a separately selected `*-diag` build for raw register access or fault
-injection. The normal images use fixed CAN addresses 1 (carrier) and 2
-(backplane), so only one board of each role can share a bus with these images.
+injection. A deployed backplane claims its own address block on CAN. On Rev A,
+run `pdcan scan` to find the carrier UID, then `pdcan assign <UID> 1` to give
+it a free individual address for this boot. Rev A uses the button survey for
+physical placement. See [commissioning](docs/pdcan/commissioning.md) for
+address ranges, slot-capable boards, and recovery.
 
 Build an unsigned application bundle after converting the linked application to
 the raw ACTIVE-partition image expected by Embassy Boot:
@@ -60,6 +63,53 @@ cargo run --package pdcan -- firmware inspect carrier-1.0.0.pdcan
 Only Linux builds open SocketCAN interfaces. Host tests, artifact inspection,
 Clap help, and schema discovery work on macOS. Embedded binaries use
 `thumbv6m-none-eabi` and the `stm32c092gc` Embassy feature.
+
+## Stable releases
+
+Release-please tracks changes under `firmware/` as one distribution. A
+`pdcan-vX.Y.Z` tag identifies the Linux x86-64 SocketCAN CLI and the two
+Rev A applications built against the same protocol. The board role, profile
+and partition layout are checked independently during an update. The SWD
+bootloader has its own installed identity and can span application releases.
+
+1. Use a Conventional Commit title when squash-merging a firmware or host
+   change, e.g. `fix(carrier): enforce the MOD1 restart interval` or
+   `feat(pdcan): add fan calibration`. A change limited to PCB or site files
+   does not queue a firmware release.
+2. Release-please opens or updates a release PR against `main`, updating
+   `firmware/CHANGELOG.md`, `firmware/version.txt`, and the release manifest.
+   Review the version and changelog and require the **Host tests, protocol
+   drift, and Generation-2 builds** check. Build and bench-test the candidate
+   from the release PR when the change warrants hardware validation.
+3. Merging the release PR creates a tagged draft. The release workflow checks
+   out that exact tag, repeats CI, builds and inspects the bundles, and
+   uploads the assets and `SHA256SUMS` before publication. If this step
+   fails, rerun **Release pdcan and firmware** from `main` using the existing
+   draft tag. Published releases cannot be overwritten by the repair path.
+
+Run the same packaging checks from `firmware/` on an x86-64 Linux host:
+
+```sh
+./scripts/package-release.sh "$(mktemp -d)"
+```
+
+The script stamps the CLI, deploy applications and CAN bundle manifests with
+the reviewed distribution version. Ordinary local builds retain the
+development versions. The downloadable `carrier-rev-a.pdcan` and
+`backplane-rev-a.pdcan` files are unsigned CAN application updates.
+The matching application ELFs and `bootloader-rev-a.elf` are for SWD.
+`bootloader-carrier-warm-rev-a.elf` is the optional SWD bootloader for
+best-effort carrier warm updates. The release excludes bench images and
+raw captures. To verify downloads, fetch all assets into one directory and run
+`sha256sum --check SHA256SUMS`. Use `chmod +x pdcan-linux-x86_64` before
+running the downloaded CLI.
+
+For first-time setup, enable **Allow GitHub Actions to create and approve pull
+requests** if using the repository token. To have release-please PRs trigger
+ordinary PR checks automatically, configure `RELEASE_PLEASE_TOKEN` with
+repository contents, issues and pull-request write access. With the default
+token, run the firmware CI workflow against the exact release PR head when
+GitHub suppresses its event. See the [release-please action documentation](https://github.com/googleapis/release-please-action#github-credentials).
 
 ## Safety and update contract
 

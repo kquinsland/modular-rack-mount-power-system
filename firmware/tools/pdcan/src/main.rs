@@ -1,5 +1,6 @@
 mod bus_cli;
 mod cli;
+mod deployment;
 mod error;
 #[cfg(target_os = "linux")]
 mod fan_calibration;
@@ -12,20 +13,20 @@ use std::{fmt::Write as _, fs, process::ExitCode};
 #[cfg(target_os = "linux")]
 use std::time::SystemTime;
 
-use clap::Parser as _;
+use clap::{CommandFactory as _, FromArgMatches as _};
 use cli::Cli;
 use error::{CliError, CliResult};
 use pdcan_artifact::{Bundle, SignatureAlgorithm};
 use pdcan_protocol::{ExtendedId, decode_header};
 #[cfg(target_os = "linux")]
 use pdcan_types::RequestId;
-#[cfg(any(target_os = "linux", test))]
 use pdcan_types::{NodeId, NodeUid};
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let json = cli.network.json;
-    match cli.run() {
+    match cli.run(&matches) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if json {
@@ -134,7 +135,6 @@ fn format_digest(digest: &[u8; 32]) -> String {
     output
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn parse_node(value: &str) -> Result<NodeId, String> {
     let raw = value
         .parse::<u8>()
@@ -142,7 +142,6 @@ fn parse_node(value: &str) -> Result<NodeId, String> {
     NodeId::new(raw).map_err(|_| format!("Node ID {raw} is outside 1..=254"))
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn parse_uid(value: &str) -> Result<NodeUid, String> {
     if value.len() != NodeUid::LENGTH * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("UID must be exactly 24 hexadecimal digits".into());
@@ -155,7 +154,6 @@ fn parse_uid(value: &str) -> Result<NodeUid, String> {
     Ok(NodeUid::from_bytes(bytes))
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn format_uid(uid: NodeUid) -> String {
     let mut output = String::with_capacity(NodeUid::LENGTH * 2);
     for byte in uid.as_bytes() {
@@ -200,6 +198,7 @@ fn run_network(_arguments: &[String]) -> CliResult<()> {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    pub(crate) mod inventory;
     pub(crate) mod topology;
     use std::{
         collections::BTreeMap,
@@ -237,6 +236,7 @@ mod linux {
         request_id: RequestId,
         timeout: Duration,
         retries: u8,
+        diag_node: Option<u8>,
         json: bool,
     }
 
@@ -248,6 +248,7 @@ mod linux {
                 request_id: generated_request_id(),
                 timeout: DEFAULT_TIMEOUT,
                 retries: DEFAULT_RETRIES,
+                diag_node: None,
                 json: false,
             }
         }
@@ -290,7 +291,9 @@ mod linux {
                                 serde_json::json!({"event":"button_press","uid":format_uid(uid),"node":node})
                             );
                         } else {
-                            println!("uid={} node={node}", format_uid(uid));
+                            let address =
+                                node.map_or_else(|| "unassigned".to_owned(), |n| n.to_string());
+                            println!("uid={} node={address}", format_uid(uid));
                         }
                         return Ok(());
                     }
@@ -375,6 +378,12 @@ mod linux {
                     if options.retries > 10 {
                         return Err("--retries must be from 0 through 10".into());
                     }
+                }
+                "--diag-target" => {
+                    index += 1;
+                    options.diag_node = Some(
+                        parse_node(arguments.get(index).ok_or("missing diagnostic target")?)?.get(),
+                    );
                 }
                 "--json" => options.json = true,
                 value => command.push(value.to_owned()),
@@ -545,14 +554,34 @@ mod linux {
         } else {
             (REQUEST_ID, RESPONSE_ID)
         };
-        let mut request = CanFdFrame::new(StandardId::new(request_id).unwrap(), &data).unwrap();
-        request.set_brs(true);
-        let socket = open(options)?;
-        let reply_id = StandardId::new(response_id).unwrap().into();
         let classic = fs::read_to_string(format!("/sys/class/net/{}/mtu", options.interface))
             .map_err(|e| CliError::Transport(e.to_string()))?
             .trim()
             == "16";
+        let (tx, reply_id) = if let Some(node) = options.diag_node {
+            let node = NodeId::new(node).map_err(|_| "invalid diagnostic node")?;
+            if classic {
+                return Err("addressed diagnostics require CAN FD".into());
+            }
+            let id = |reply| {
+                socketcan::Id::Extended(
+                    socketcan::ExtendedId::new(
+                        pdcan_protocol::diag::addressed_id(node, options.requester, reply).get(),
+                    )
+                    .unwrap(),
+                )
+            };
+            (id(false), id(true))
+        } else {
+            // Explicitly isolated bring-up firmware uses role-specific standard identifiers.
+            (
+                StandardId::new(request_id).unwrap().into(),
+                StandardId::new(response_id).unwrap().into(),
+            )
+        };
+        let mut request = CanFdFrame::new(tx, &data).unwrap();
+        request.set_brs(true);
+        let socket = open(options)?;
         let telemetry = matches!(op, INA_SAMPLE | MODULE_SAMPLE | FAN_TACH_SAMPLE | SETTINGS);
         if classic && (telemetry || matches!(op, FAN_DUTY | FAN_RELEASE | FAN_POLICY)) {
             return Err("this diagnostic operation requires CAN FD".into());
@@ -618,6 +647,14 @@ mod linux {
             return Err("missing monitor format".into());
         };
         debug_assert_eq!(flag, "--format");
+        let (sensor, rest) = if let [flag, rom, tail @ ..] = rest
+            && flag == "--sensor"
+        {
+            let number = u64::from_str_radix(rom, 16).map_err(|_| "invalid 1-Wire ROM")?;
+            (Some(number.swap_bytes()), tail)
+        } else {
+            (None, rest)
+        };
         let count = match rest {
             [] => None,
             [flag, value] if flag == "--count" => {
@@ -627,7 +664,7 @@ mod linux {
         };
         let socket = open(options)?;
         if format == "jsonl" {
-            return crate::monitor_json::stream(&socket, &options.interface, count);
+            return crate::monitor_json::stream(&socket, &options.interface, count, sensor);
         }
         let mut displayed = 0;
         loop {
@@ -635,6 +672,9 @@ mod linux {
             let Some((id, payload)) = protocol_frame(&frame) else {
                 continue;
             };
+            if sensor.is_some_and(|rom| !crate::monitor_json::matches_probe(rom, id, payload)) {
+                continue;
+            }
             if let Ok(header) = decode_header(id) {
                 if let Ok(t) = pdcan_protocol::decode_temperature(id, payload) {
                     let reading = t.reading;
@@ -646,7 +686,11 @@ mod linux {
                         "node={} sensor={:?} id={:016x} seq={} status={:?} temperature={value}",
                         t.node,
                         reading.sensor.source,
-                        reading.sensor.identifier,
+                        if reading.sensor.source == pdcan_types::TemperatureSource::OneWire {
+                            reading.sensor.identifier.swap_bytes()
+                        } else {
+                            reading.sensor.identifier
+                        },
                         reading.sequence,
                         reading.status
                     );
@@ -681,13 +725,23 @@ mod linux {
                 let Some((id, payload)) = protocol_frame(&frame) else {
                     continue;
                 };
-                let Ok((_, CommissioningMessage::DiscoveryResponse { nonce: reply, info })) =
+                let Ok((header, CommissioningMessage::DiscoveryResponse { nonce: reply, info })) =
                     decode_commissioning(id, payload)
                 else {
                     continue;
                 };
-                if reply == nonce && filter.is_none_or(|node| info.node_id == Some(node)) {
-                    found.insert(info.uid, info);
+                if header.requester == options.requester
+                    && reply == nonce
+                    && filter.is_none_or(|node| info.node_id == Some(node))
+                    && found
+                        .insert(info.uid, info)
+                        .is_some_and(|old| old.node_id != info.node_id)
+                {
+                    return Err(format!(
+                        "board {} changed address during discovery; retry",
+                        format_uid(info.uid)
+                    )
+                    .into());
                 }
             }
         }
@@ -742,16 +796,22 @@ mod linux {
             _ => unreachable!(),
         };
         let frame = encode_commissioning(options.requester, message).map_err(codec)?;
+        let target_uid = parse_uid(&arguments[0])?;
+        let timeout = if command == "assign" {
+            options.timeout.max(Duration::from_millis(1800))
+        } else {
+            options.timeout
+        };
         let socket = open(options)?;
         for _ in 0..=options.retries {
             write_frame(&socket, frame, &options.interface)?;
-            let deadline = Instant::now() + options.timeout;
+            let deadline = Instant::now() + timeout;
             while let Some(received) = read_until(&socket, deadline, &options.interface)? {
                 let Some((id, payload)) = protocol_frame(&received) else {
                     continue;
                 };
                 let Ok((
-                    _,
+                    header,
                     CommissioningMessage::Result {
                         request_id,
                         uid,
@@ -764,13 +824,28 @@ mod linux {
                 else {
                     continue;
                 };
-                if request_id == options.request_id && request_opcode == expected_opcode {
+                if header.requester == options.requester
+                    && uid == target_uid
+                    && request_id == options.request_id
+                    && request_opcode == expected_opcode
+                {
                     println!(
                         "uid={} node={:?} state={state:?} result={result:?}",
                         format_uid(uid),
                         node_id.map(NodeId::get)
                     );
                     return if result == pdcan_protocol::CommandResult::Ok {
+                        if let CommissioningMessage::AssignNode {
+                            node_id: expected, ..
+                        } = message
+                        {
+                            let live = discover(options, None)?;
+                            if inventory::verify_route(&live, target_uid)? != expected {
+                                return Err(
+                                    "assigned address did not match live UID discovery".into()
+                                );
+                            }
+                        }
                         Ok(())
                     } else {
                         Err(CliError::NodeRejected(format!(
@@ -832,6 +907,19 @@ mod linux {
                     && info.node == node.get()
                 {
                     println!("info={info:?}");
+                    println!(
+                        "firmware_version={}",
+                        info.firmware.with_build(info.firmware_build)
+                    );
+                    let version = info.bootloader;
+                    if version == pdcan_types::FirmwareVersion::ZERO {
+                        println!("bootloader_version=unknown");
+                    } else {
+                        println!(
+                            "bootloader_version={}",
+                            version.with_build(info.bootloader_build)
+                        );
+                    }
                     received_info = true;
                 }
                 if accepted && received_state && received_info {
@@ -1351,12 +1439,24 @@ mod linux {
     }
 
     fn print_discovery(info: &DiscoveryInfo, json: bool) {
+        let node = &info.node_info;
+        let firmware_version = node.firmware.with_build(node.firmware_build).to_string();
+        let bootloader_version =
+            (node.bootloader != pdcan_types::FirmwareVersion::ZERO).then(|| {
+                node.bootloader
+                    .with_build(node.bootloader_build)
+                    .to_string()
+            });
         if json {
             println!(
                 "{}",
                 serde_json::json!({
                     "uid": format_uid(info.uid),
                     "node": info.node_id.map(NodeId::get),
+                    "hardware_revision": node.descriptor.hardware_revision.get(),
+                    "hardware_design_commit": node.hardware_design.map(|c| c.to_string()),
+                    "firmware_version": firmware_version,
+                    "bootloader_version": bootloader_version,
                     "role": match info.node_info.descriptor.role {
                         NodeRole::Backplane => "backplane",
                         NodeRole::Carrier => "carrier",
@@ -1377,7 +1477,7 @@ mod linux {
             );
         } else {
             println!(
-                "uid={} node={:?} role={:?} profile={:?} update={:?} capabilities=0x{:016x} protocol={}.{}",
+                "uid={} node={:?} role={:?} profile={:?} update={:?} capabilities=0x{:016x} protocol={}.{} hw={} firmware={} bootloader={}",
                 format_uid(info.uid),
                 info.node_id.map(NodeId::get),
                 info.node_info.descriptor.role,
@@ -1385,7 +1485,10 @@ mod linux {
                 info.node_info.descriptor.update_impact,
                 info.node_info.descriptor.capabilities.bits(),
                 info.protocol_major,
-                info.protocol_minor
+                info.protocol_minor,
+                node.descriptor.hardware_revision.get(),
+                firmware_version,
+                bootloader_version.as_deref().unwrap_or("unknown")
             );
         }
     }

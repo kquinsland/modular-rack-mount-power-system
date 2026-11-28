@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod allocation;
+
 use pdcan_types::{
     BACKPLANE_FAN_COUNT, CarrierPolicy, CommissioningState, FanConfig, FanId, FaultFlags,
     ImageTarget, NodeDescriptor, NodeId, NodeRole, NodeUid, PdLimits, ServiceState, UpdateError,
@@ -396,6 +398,11 @@ impl UpdateController {
             manifest: None,
             next_offset: 0,
         }
+    }
+
+    /// Forget the transfer identity when its addressing context changes.
+    pub fn reset_session(&mut self) {
+        *self = Self::new(self.target, self.impact);
     }
 
     pub const fn state(&self) -> UpdateState {

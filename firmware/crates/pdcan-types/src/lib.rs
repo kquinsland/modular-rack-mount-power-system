@@ -1,6 +1,10 @@
 #![no_std]
 
+pub mod allocation;
+pub mod boot_identity;
 pub mod hardware;
+mod provenance;
+pub use provenance::{BuildStamp, CommitHash, HARDWARE_DESIGN, SOURCE_BUILD};
 
 use core::fmt;
 
@@ -312,6 +316,10 @@ pub struct FirmwareVersion {
     pub minor: u16,
     pub patch: u16,
 }
+
+/// Release-please suite version supplied when packaging normal deployment binaries.
+pub const DISTRIBUTION_VERSION: Option<FirmwareVersion> =
+    include!(concat!(env!("OUT_DIR"), "/release_version.rs"));
 
 impl FirmwareVersion {
     pub const ZERO: Self = Self {

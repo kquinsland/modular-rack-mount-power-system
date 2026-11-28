@@ -87,15 +87,7 @@ impl RegArgs {
 }
 
 #[derive(Debug, Args)]
-struct Node {
-    /// Diagnostic node: 1 carrier, 2 backplane.
-    #[arg(long,value_parser=clap::value_parser!(u8).range(1..=2))]
-    node: u8,
-}
-#[derive(Debug, Args)]
 struct Device {
-    #[command(flatten)]
-    node: Node,
     /// Unshifted 7-bit peripheral address, e.g. 0x40.
     #[arg(long,value_parser=address)]
     addr: u8,
@@ -113,8 +105,6 @@ struct RegisterAddress {
 }
 #[derive(Debug, Args)]
 struct Scan {
-    #[command(flatten)]
-    node: Node,
     #[arg(long,default_value="0x08",value_parser=address)]
     first: u8,
     #[arg(long,default_value="0x77",value_parser=address)]
@@ -162,15 +152,15 @@ fn frame(node: u8, addr: u8, op: u8) -> w::Frame {
     f
 }
 impl RegisterAddress {
-    fn request(&self, op: u8) -> w::Frame {
-        let mut f = frame(self.device.node.node, self.device.addr, op);
-        f[13] = self.reg_width.unwrap_or(
-            if self.device.node.node == 1 && self.device.addr == w::SW_ADDRESS {
+    fn request(&self, op: u8, node: u8) -> w::Frame {
+        let mut f = frame(node, self.device.addr, op);
+        f[13] = self
+            .reg_width
+            .unwrap_or(if self.device.addr == w::SW_ADDRESS {
                 2
             } else {
                 1
-            },
-        );
+            });
         f[14..16].copy_from_slice(&self.register.to_be_bytes());
         f
     }
@@ -182,7 +172,7 @@ impl Scan {
             return Err("first scan address exceeds last".into());
         }
         let list = (self.first..=self.last)
-            .map(|addr| frame(self.node.node, addr, w::PROBE))
+            .map(|addr| frame(n.diag_node.unwrap(), addr, w::PROBE))
             .collect();
         run(n, list)
     }
@@ -193,7 +183,7 @@ impl Transfer {
         if self.write.is_empty() && self.read.is_none() {
             return Err("supply --write or --read".into());
         }
-        let mut f = frame(self.device.node.node, self.device.addr, w::TRANSFER);
+        let mut f = frame(n.diag_node.unwrap(), self.device.addr, w::TRANSFER);
         f[16] = u8::try_from(self.write.len()).map_err(|_| "too many I2C bytes")?;
         f[17] = self.read.unwrap_or(0);
         f[19..19 + self.write.len()].copy_from_slice(&self.write);
@@ -203,7 +193,7 @@ impl Transfer {
 #[schema_handler(run)]
 impl Read {
     fn run(self, n: &NetworkArgs) -> CliResult<()> {
-        let mut f = self.reg.request(w::READ);
+        let mut f = self.reg.request(w::READ, n.diag_node.unwrap());
         f[17] = self.count;
         run(n, vec![f])
     }
@@ -211,7 +201,7 @@ impl Read {
 #[schema_handler(run)]
 impl Write {
     fn run(self, n: &NetworkArgs) -> CliResult<()> {
-        let mut f = self.reg.request(w::WRITE);
+        let mut f = self.reg.request(w::WRITE, n.diag_node.unwrap());
         f[16] = u8::try_from(self.bytes.len()).map_err(|_| "too many I2C bytes")?;
         f[19..19 + self.bytes.len()].copy_from_slice(&self.bytes);
         run(n, vec![f])
@@ -220,7 +210,7 @@ impl Write {
 #[schema_handler(run)]
 impl Update {
     fn run(self, n: &NetworkArgs) -> CliResult<()> {
-        let mut f = self.reg.request(w::UPDATE);
+        let mut f = self.reg.request(w::UPDATE, n.diag_node.unwrap());
         f[16] = 2;
         f[19] = self.mask;
         f[20] = self.value;
@@ -267,23 +257,19 @@ fn identify_requests(network: &NetworkArgs, requests: &mut [w::Frame]) -> CliRes
 
 #[cfg(target_os = "linux")]
 fn run(n: &NetworkArgs, mut requests: Vec<w::Frame>) -> CliResult<()> {
-    use pdcan_protocol::diag::{
-        BACKPLANE_REQUEST_ID, BACKPLANE_RESPONSE_ID, REQUEST_ID, RESPONSE_ID,
-    };
+    use pdcan_protocol::diag::addressed_id;
+    use pdcan_types::{NodeId, RequesterId};
     use serde_json::json;
-    use socketcan::{CanAnyFrame, CanFdFrame, CanFdSocket, EmbeddedFrame as _, Socket, StandardId};
+    use socketcan::{CanAnyFrame, CanFdFrame, CanFdSocket, EmbeddedFrame as _, ExtendedId, Socket};
     use std::time::{Duration, Instant};
     identify_requests(n, &mut requests)?;
     let sock = CanFdSocket::open(&n.interface).map_err(|e| CliError::Transport(e.to_string()))?;
     let node = requests[0][10];
+    let address = NodeId::new(node).map_err(|_| "invalid operational address")?;
+    let requester = RequesterId::new(n.requester).map_err(|_| "invalid requester")?;
+    let tx = ExtendedId::new(addressed_id(address, requester, false).get()).unwrap();
+    let rx = ExtendedId::new(addressed_id(address, requester, true).get()).unwrap();
     let scan = requests[0][1] == w::PROBE;
-    let (tx, rx) = if node == 1 {
-        (REQUEST_ID, RESPONSE_ID)
-    } else {
-        (BACKPLANE_REQUEST_ID, BACKPLANE_RESPONSE_ID)
-    };
-    let rx = StandardId::new(rx).unwrap();
-    let tx = StandardId::new(tx).unwrap();
     let mut found = Vec::new();
     for mut f in requests {
         let mut response = None;

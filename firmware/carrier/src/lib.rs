@@ -3,7 +3,7 @@
 use pdcan_drivers::ina237::{AdcRange, Config as Ina237Config};
 use pdcan_types::{CapabilityFlags, NodeDescriptor, PdLimits, UpdateImpact};
 
-/// Provisional Rev A carrier bus address until UID commissioning is enabled.
+/// Address used by isolated bring-up images. Deployed carriers boot unassigned.
 pub const NODE: u8 = 1;
 
 pub const MCU: &str = "STM32C092GCU6";
@@ -74,5 +74,6 @@ mod tests {
         assert_eq!(INA237_CONFIG.adc_range, AdcRange::Wide);
     }
 }
+pub mod commissioning;
 pub mod restart;
 pub mod update;

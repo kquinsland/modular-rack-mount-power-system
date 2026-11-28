@@ -2,6 +2,7 @@
 use super::{discover, open, parse_options, protocol_frame, read_until};
 use crate::{
     cli::NetworkArgs,
+    deployment::{Deployment, PlacementMethod, Slot},
     error::{CliError, CliResult},
     format_uid, parse_uid,
 };
@@ -18,26 +19,6 @@ use std::{
 };
 
 const SLOTS: u8 = 6;
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-enum Slot {
-    Unsurveyed,
-    Empty {
-        observed_unix_s: u64,
-    },
-    Occupied {
-        carrier_uid: String,
-        method: PlacementMethod,
-        observed_unix_s: u64,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum PlacementMethod {
-    OperatorButton,
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,10 +261,8 @@ fn survey(
                     continue;
                 };
                 let uid = format_uid(uid);
-                if carriers.get(&uid) != Some(&Some(node)) {
-                    eprintln!(
-                        "Ignoring button from {uid}, node {node}, which did not match this scan."
-                    );
+                if carriers.get(&uid) != Some(&node) {
+                    eprintln!("Ignoring button from {uid} whose address did not match this scan.");
                     continue;
                 }
                 if let Some((p, i)) = inventory.location(&uid) {
@@ -308,11 +287,87 @@ fn survey(
     Ok(())
 }
 
-pub(crate) fn build(network: &NetworkArgs, path: &Path) -> CliResult<()> {
-    let original = existing(path)?;
-    let mut inventory: Inventory = match &original {
-        Some(bytes) => serde_yaml_ng::from_slice(bytes).map_err(artifact)?,
-        None => Inventory::default(),
+impl Inventory {
+    fn from_deployment(cfg: &Deployment) -> Self {
+        let backplanes = cfg
+            .nodes
+            .iter()
+            .filter(|(_, node)| !node.slots.is_empty())
+            .map(|(uid, node)| {
+                let slots = (1..=SLOTS)
+                    .map(|n| {
+                        (
+                            n,
+                            node.slots
+                                .get(&n.to_string())
+                                .cloned()
+                                .unwrap_or(Slot::Unsurveyed),
+                        )
+                    })
+                    .collect();
+                (uid.clone(), slots)
+            })
+            .collect();
+        Self {
+            backplanes,
+            ..Self::default()
+        }
+    }
+    fn merge_into(self, cfg: &mut Deployment) {
+        for id in self
+            .last_scan
+            .carrier_uids
+            .iter()
+            .chain(&self.last_scan.backplane_uids)
+        {
+            cfg.nodes.entry(id.clone()).or_default();
+        }
+        for (parent, slots) in self.backplanes {
+            for slot in slots.values() {
+                if let Slot::Occupied { carrier_uid, .. } = slot {
+                    cfg.nodes.entry(carrier_uid.clone()).or_default();
+                }
+            }
+            cfg.nodes.entry(parent).or_default().slots =
+                slots.into_iter().map(|(n, s)| (n.to_string(), s)).collect();
+        }
+    }
+}
+
+pub(crate) fn import(network: &NetworkArgs, path: &Path) -> CliResult<()> {
+    let selected = network.selected();
+    let mut cfg = selected.config.clone();
+    let inv: Inventory =
+        serde_yaml_ng::from_slice(&fs::read(path).map_err(artifact)?).map_err(artifact)?;
+    inv.validate()?;
+    if inv
+        .backplanes
+        .keys()
+        .any(|uid| cfg.nodes.get(uid).is_some_and(|n| !n.slots.is_empty()))
+    {
+        return Err("deployment already contains a slot survey for an imported backplane".into());
+    }
+    inv.merge_into(&mut cfg);
+    selected.save(&cfg)
+}
+
+pub(crate) fn build(network: &NetworkArgs, output: Option<&Path>) -> CliResult<()> {
+    let selected = network.selected();
+    let path = output.unwrap_or(&selected.path);
+    let original = if output.is_some() {
+        existing(path)?
+    } else {
+        None
+    };
+    let mut cfg = selected.config.clone();
+    if output.is_none() && selected.original.is_some() && network.interface != cfg.interface {
+        return Err("deployment interface differs from survey interface".into());
+    }
+    cfg.interface.clone_from(&network.interface);
+    let mut inventory = match (output, &original) {
+        (Some(_), Some(bytes)) => serde_yaml_ng::from_slice(bytes).map_err(artifact)?,
+        (Some(_), None) => Inventory::default(),
+        (None, _) => Inventory::from_deployment(&cfg),
     };
     inventory.validate()?;
     let mut args = Vec::new();
@@ -321,8 +376,16 @@ pub(crate) fn build(network: &NetworkArgs, path: &Path) -> CliResult<()> {
     let nodes = discover(&opts, None)?;
     let mut parents = Vec::new();
     let mut carriers = BTreeMap::new();
+    let at = chrono::Utc::now();
     for (uid, info) in nodes {
         let uid = format_uid(uid);
+        let device = cfg.nodes.entry(uid.clone()).or_default();
+        let mut obs = super::inventory::BusScan::observed(&info, at, None);
+        if let Some(previous) = &device.observed {
+            obs.parent_uid.clone_from(&previous.parent_uid);
+            obs.slot = previous.slot;
+        }
+        device.observed = Some(obs);
         let desc = info.node_info.descriptor;
         eprintln!(
             "Discovered {:?} {uid}, node {:?}",
@@ -348,7 +411,7 @@ pub(crate) fn build(network: &NetworkArgs, path: &Path) -> CliResult<()> {
         backplane_uids: parents.clone(),
     };
     let input = keyboard();
-    let mut selected = parents.clone();
+    let mut surveyed = parents.clone();
     if parents.len() > 1 {
         eprintln!("Enter the backplane UID to survey, or 'all' for the listed order.");
         let choice = line(&input)?.trim().to_ascii_lowercase();
@@ -356,13 +419,32 @@ pub(crate) fn build(network: &NetworkArgs, path: &Path) -> CliResult<()> {
             if !parents.contains(&choice) {
                 return Err("Unknown backplane UID.".into());
             }
-            selected = vec![choice];
+            surveyed = vec![choice];
         }
     }
     eprintln!(
         "Press the carrier button, or type e (empty), s (skip), undo, finish, or quit. A skip keeps the previous observation."
     );
-    survey(&opts, &mut inventory, &selected, &carriers, &input)?;
+    survey(&opts, &mut inventory, &surveyed, &carriers, &input)?;
+    summarize(&inventory, &carriers);
+    if !confirm(&input, &format!("Save inventory to {}?", path.display()))? {
+        eprintln!("Survey discarded.");
+        return Ok(());
+    }
+    if output.is_some() {
+        save(path, original.as_deref(), &inventory)?;
+    } else {
+        inventory.clone().merge_into(&mut cfg);
+        selected.save(&cfg)?;
+    }
+    if network.json {
+        println!("{}", serde_json::to_string(&inventory).map_err(artifact)?);
+    }
+    eprintln!("Saved {}", path.display());
+    Ok(())
+}
+
+fn summarize(inventory: &Inventory, carriers: &BTreeMap<String, Option<u8>>) {
     for (p, slots) in &inventory.backplanes {
         eprintln!("Backplane {p}");
         for (slot, record) in slots {
@@ -375,16 +457,6 @@ pub(crate) fn build(network: &NetworkArgs, path: &Path) -> CliResult<()> {
     {
         eprintln!("Discovered and unplaced: {carrier}");
     }
-    if !confirm(&input, &format!("Save inventory to {}?", path.display()))? {
-        eprintln!("Survey discarded.");
-        return Ok(());
-    }
-    save(path, original.as_deref(), &inventory)?;
-    if network.json {
-        println!("{}", serde_json::to_string(&inventory).map_err(artifact)?);
-    }
-    eprintln!("Saved {}", path.display());
-    Ok(())
 }
 
 fn now() -> u64 {

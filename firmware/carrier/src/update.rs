@@ -19,13 +19,19 @@ pub fn receiver<F: NorFlash>(flash: F, writable: bool) -> pdcan_update_receiver:
     )
 }
 
-pub const VERSION: FirmwareVersion = FirmwareVersion {
+pub const VERSION: FirmwareVersion =
+    match (cfg!(feature = "deploy"), pdcan_types::DISTRIBUTION_VERSION) {
+        (true, Some(version)) => version,
+        _ => LOCAL_VERSION,
+    };
+
+const LOCAL_VERSION: FirmwareVersion = FirmwareVersion {
     major: 0,
     minor: 1,
     patch: if cfg!(feature = "diag-startup-trace") {
         28
     } else if cfg!(feature = "stable-bench") {
-        27
+        29
     } else if cfg!(feature = "persistent-settings") {
         17
     } else if cfg!(feature = "diag-watchdog-trial") {

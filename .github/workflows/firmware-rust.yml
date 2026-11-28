@@ -29,3 +29,6 @@ jobs:
 
       - name: Validate workspace and firmware
         run: cargo xtask ci
+
+      - name: Check stable release packaging
+        run: ./scripts/package-release.sh "$RUNNER_TEMP/pdcan-assets"
